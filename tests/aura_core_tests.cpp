@@ -1,6 +1,8 @@
 #include "aura/color.hpp"
 #include "aura/gift_unwrap.hpp"
+#include "aura/i18n.hpp"
 #include "aura/metadata.hpp"
+#include "aura/nds_banner.hpp"
 #include "aura/physics.hpp"
 #include "aura/theme.hpp"
 
@@ -181,9 +183,53 @@ void TestMetadataPathsAndHelpers() {
     AuraSettings st;
     st.darkModeOverride = 9;
     st.depth3dPercent = 250;
+    st.locale = "invalid";
     st.Clamp();
     CHECK(st.darkModeOverride == 0);
     CHECK(st.depth3dPercent == 100);
+    CHECK(st.locale == "en");
+    CHECK(AuraPaths::LogsDir(EcosystemPlatform::Ctr3ds) == "/_aura/logs");
+    CHECK(AuraPaths::BackupsDir(EcosystemPlatform::Ctr3ds) == "/_aura/backups");
+
+    // i18n lookup + cycle
+    CHECK(LocaleFromCode("es") == Locale::Es);
+    CHECK(LocaleFromCode("unknown") == Locale::En);
+    CHECK(std::string(Tr(Locale::Es, UiStr::Launch)) == "Iniciar");
+    CHECK(std::string(Tr(Locale::De, UiStr::System)) == "System");
+    CHECK(NextLocale(Locale::De) == Locale::En);
+    ++gPassed;
+}
+
+void TestNdsStaticAndAnimatedDsiBannerDecode() {
+    using namespace aura;
+    std::vector<uint8_t> banner(0x23C0, 0);
+    banner[0] = 0x03; banner[1] = 0x01;  // v0x0103
+
+    // Static frame + animated frame 0 & frame 1 palettes
+    banner[0x0222] = 0x1F; banner[0x0223] = 0x00;  // color 1 = pure red BGR555
+    banner[0x0020] = 0x01;                         // pixel(0,0) = 1
+    banner[0x1240] = 0x01;                         // anim frame 0 pixel(0,0) = 1
+    banner[0x1440] = 0x01;                         // anim frame 1 pixel(0,0) = 1
+    banner[0x2242] = 0x1F; banner[0x2243] = 0x00;  // anim pal 0 color 1 = red
+    banner[0x2262] = 0x00; banner[0x2263] = 0x7C;  // anim pal 1 color 1 = blue
+
+    // Sequence tokens: step 0 = bmp 0, pal 0, dur 10; step 1 = bmp 1, pal 1, dur 10
+    uint16_t t0 = 10u | (0u << 8) | (0u << 11);
+    uint16_t t1 = 10u | (1u << 8) | (1u << 11);
+    banner[0x2340] = static_cast<uint8_t>(t0 & 0xFF); banner[0x2341] = static_cast<uint8_t>(t0 >> 8);
+    banner[0x2342] = static_cast<uint8_t>(t1 & 0xFF); banner[0x2343] = static_cast<uint8_t>(t1 >> 8);
+    uint16_t animCrc = NdsBannerCrc16(banner.data() + 0x1240, 0x1180);
+    banner[0x0008] = static_cast<uint8_t>(animCrc & 0xFF);
+    banner[0x0009] = static_cast<uint8_t>(animCrc >> 8);
+
+    NdsBannerAnim anim;
+    CHECK(DecodeNdsBanner32(banner.data(), banner.size(), anim));
+    CHECK(anim.valid && anim.animated);
+    CHECK(anim.frameCount == 2);
+    CHECK(anim.FrameIndexAtTick(3) == 0);
+    CHECK(anim.FrameIndexAtTick(13) == 1);
+    CHECK(anim.FrameIndexAtTick(23) == 0);
+    CHECK(anim.frames[0][0] != anim.frames[1][0]);
     ++gPassed;
 }
 
@@ -195,6 +241,7 @@ int main() {
     TestInertialScrollerAndParallax();
     TestGiftUnwrap4BeatSequence();
     TestMetadataPathsAndHelpers();
+    TestNdsStaticAndAnimatedDsiBannerDecode();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

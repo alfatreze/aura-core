@@ -41,6 +41,14 @@ struct AuraPaths {
     static std::string NotesDir(EcosystemPlatform plat) {
         return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/notes";
     }
+
+    static std::string LogsDir(EcosystemPlatform plat) {
+        return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/logs";
+    }
+
+    static std::string BackupsDir(EcosystemPlatform plat) {
+        return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/backups";
+    }
 };
 
 struct AuraSettings {
@@ -53,12 +61,18 @@ struct AuraSettings {
     bool frostedGlass = true;
     bool lumaAutoboot = true;
     bool kioskMode = false;
+    std::string locale = "en";
+    bool highContrast = false;
+    bool reducedMotion = false;
 
     void Clamp() {
         if (darkModeOverride > 2) darkModeOverride = 0;
         if (accentPreset > 6) accentPreset = 0;
         if (petalDensity > 3) petalDensity = 2;
         if (depth3dPercent > 100) depth3dPercent = 100;
+        if (locale != "en" && locale != "es" && locale != "ja" && locale != "fr" && locale != "de") {
+            locale = "en";
+        }
     }
 };
 
