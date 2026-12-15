@@ -718,6 +718,126 @@ void TestPhase3CheckpointSwapEngineAndCrashRecovery() {
     ++gPassed;
 }
 
+void TestP103ValidatedGenerationReplacementAndRecovery() {
+    const std::string base = "/tmp/aura_p103_test.json";
+    const std::string part = base + ".part";
+    const std::string bak = base + ".bak";
+    const std::string src = "/tmp/aura_p103_src.bin";
+    const std::string copyDst = "/tmp/aura_p103_copy.bin";
+    const std::string copyPart = copyDst + ".part";
+    const std::string copyBak = copyDst + ".bak";
+
+    std::remove(base.c_str());
+    std::remove(part.c_str());
+    std::remove(bak.c_str());
+    std::remove(src.c_str());
+    std::remove(copyDst.c_str());
+    std::remove(copyPart.c_str());
+    std::remove(copyBak.c_str());
+
+    // 1. Corrupt current JSON beside valid .bak -> MUST restore valid .bak (never clobber .bak!)
+    {
+        FILE* fb = std::fopen(bak.c_str(), "wb");
+        CHECK(fb != nullptr);
+        const char* validJson = "{\"themeId\":\"sakura\",\"ok\":true}\n";
+        std::fwrite(validJson, 1, std::strlen(validJson), fb);
+        std::fclose(fb);
+
+        FILE* fd = std::fopen(base.c_str(), "wb");
+        CHECK(fd != nullptr);
+        const char* truncatedJson = "{\"themeId\":\"sak";
+        std::fwrite(truncatedJson, 1, std::strlen(truncatedJson), fd);
+        std::fclose(fd);
+
+        FILE* fp = std::fopen(part.c_str(), "wb");
+        CHECK(fp != nullptr);
+        std::fwrite("{\"broken\":", 1, 10, fp);
+        std::fclose(fp);
+
+        CHECK(aura_recover_atomic_file_validated(base.c_str(), aura_validate_json_object_file, nullptr) ==
+              AURA_RECOVER_RESTORED_BAK);
+        CHECK(aura_validate_json_object_file(base.c_str(), nullptr));
+        CHECK(!aura_fs_file_exists(bak.c_str()));
+        CHECK(!aura_fs_file_exists(part.c_str()));
+    }
+
+    // 2. Missing dst & .bak beside complete validated .part -> promotes .part cleanly
+    {
+        std::remove(base.c_str());
+        std::remove(bak.c_str());
+        FILE* fp = std::fopen(part.c_str(), "wb");
+        CHECK(fp != nullptr);
+        const char* validJson2 = "{\"schemaVersion\":1,\"promoted\":true}\n";
+        std::fwrite(validJson2, 1, std::strlen(validJson2), fp);
+        std::fclose(fp);
+
+        CHECK(aura_recover_atomic_file_validated(base.c_str(), aura_validate_json_object_file, nullptr) ==
+              AURA_RECOVER_PROMOTED_PART);
+        CHECK(aura_validate_json_object_file(base.c_str(), nullptr));
+        CHECK(!aura_fs_file_exists(part.c_str()));
+    }
+
+    // 3. Corrupt dst + corrupt .bak + corrupt .part -> BLOCKED without deleting evidence
+    {
+        FILE* fd = std::fopen(base.c_str(), "wb");
+        std::fwrite("not-json", 1, 8, fd);
+        std::fclose(fd);
+        FILE* fb = std::fopen(bak.c_str(), "wb");
+        std::fwrite("{\"incomplete", 1, 12, fb);
+        std::fclose(fb);
+        FILE* fp = std::fopen(part.c_str(), "wb");
+        std::fwrite("{", 1, 1, fp);
+        std::fclose(fp);
+
+        CHECK(aura_recover_atomic_file_validated(base.c_str(), aura_validate_json_object_file, nullptr) ==
+              AURA_RECOVER_BLOCKED_CORRUPT);
+        CHECK(aura_fs_file_exists(base.c_str()));
+        CHECK(aura_fs_file_exists(bak.c_str()));
+        CHECK(aura_fs_file_exists(part.c_str()));
+    }
+
+    // 4. Verified exact-byte write + FNV-1a/size atomic copy & replacement preserves valid .bak over corrupt dst
+    {
+        const char* validInit = "{\"v\":1}";
+        CHECK(aura_atomic_write_bytes(base.c_str(), validInit, std::strlen(validInit)));
+        CHECK(aura_validate_json_object_file(base.c_str(), nullptr));
+
+        // Corrupt dst, valid .bak present -> atomic replace with invalid staging MUST refuse & keep valid .bak
+        FILE* fb = std::fopen(bak.c_str(), "wb");
+        std::fwrite(validInit, 1, std::strlen(validInit), fb);
+        std::fclose(fb);
+        FILE* fd = std::fopen(base.c_str(), "wb");
+        std::fwrite("{truncated", 1, 10, fd);
+        std::fclose(fd);
+        FILE* fp = std::fopen(part.c_str(), "wb");
+        std::fwrite("{bad_stage", 1, 10, fp);
+        std::fclose(fp);
+        CHECK(!aura_atomic_replace_file_validated(part.c_str(), base.c_str(), aura_validate_json_object_file, nullptr));
+        CHECK(aura_validate_json_object_file(bak.c_str(), nullptr));
+
+        // Atomic copy file with reopened FNV-1a verification
+        FILE* fs = std::fopen(src.c_str(), "wb");
+        CHECK(fs != nullptr);
+        const char payload[] = "SAV_BINARY_PAYLOAD_1234567890";
+        std::fwrite(payload, 1, sizeof(payload) - 1, fs);
+        std::fclose(fs);
+        CHECK(aura_atomic_copy_file(src.c_str(), copyDst.c_str()));
+        AuraByteSpan expectSpan{payload, sizeof(payload) - 1};
+        CHECK(aura_validate_exact_bytes(copyDst.c_str(), &expectSpan));
+        CHECK(!aura_fs_file_exists(copyBak.c_str()));
+        CHECK(!aura_fs_file_exists(copyPart.c_str()));
+    }
+
+    std::remove(base.c_str());
+    std::remove(part.c_str());
+    std::remove(bak.c_str());
+    std::remove(src.c_str());
+    std::remove(copyDst.c_str());
+    std::remove(copyPart.c_str());
+    std::remove(copyBak.c_str());
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -733,6 +853,7 @@ int main() {
     TestPhase1LoaderContractLaunchStateAndHotkeys();
     TestPhase2MultiUserProfilesContract();
     TestPhase3CheckpointSwapEngineAndCrashRecovery();
+    TestP103ValidatedGenerationReplacementAndRecovery();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
