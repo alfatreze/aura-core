@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuraBacklog",
+  "type": "object",
+  "required": ["version", "entries"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "ribbon"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "ribbon": {
+            "type": "string",
+            "enum": ["none", "playing", "beaten", "completed_100", "backlog"]
+          }
+        }
+      }
+    }
+  }
+}

@@ -4,6 +4,7 @@
 #include "aura/metadata.hpp"
 #include "aura/nds_banner.hpp"
 #include "aura/physics.hpp"
+#include "aura/schema_contract.hpp"
 #include "aura/theme.hpp"
 
 #include <cmath>
@@ -183,13 +184,25 @@ void TestMetadataPathsAndHelpers() {
     AuraSettings st;
     st.darkModeOverride = 9;
     st.depth3dPercent = 250;
+    st.guestPin = "ab";
     st.locale = "invalid";
     st.Clamp();
     CHECK(st.darkModeOverride == 0);
     CHECK(st.depth3dPercent == 100);
+    CHECK(st.guestPin == "1234");
     CHECK(st.locale == "en");
     CHECK(AuraPaths::LogsDir(EcosystemPlatform::Ctr3ds) == "/_aura/logs");
     CHECK(AuraPaths::BackupsDir(EcosystemPlatform::Ctr3ds) == "/_aura/backups");
+    CHECK(AuraPaths::BacklogPath(EcosystemPlatform::Ctr3ds) == "/_aura/backlog.json");
+    CHECK(AuraPaths::CheckpointSavesDir() == "/3ds/Checkpoint/saves");
+    CHECK(AuraPaths::CheckpointExtDataDir() == "/3ds/Checkpoint/extdata");
+    CHECK(AuraPaths::Covers3dsDir() == "/_aura/covers/3ds");
+
+    CHECK(std::string(BacklogRibbonLabel(BacklogRibbon::Playing)) == "Playing");
+    CHECK(std::string(BacklogRibbonSlug(BacklogRibbon::Completed100)) == "completed_100");
+    CHECK(ParseBacklogRibbon("completed_100") == BacklogRibbon::Completed100);
+    CHECK(ParseBacklogRibbon("backlog") == BacklogRibbon::Backlog);
+    CHECK(NextBacklogRibbon(BacklogRibbon::Backlog) == BacklogRibbon::None);
 
     // i18n lookup + cycle
     CHECK(LocaleFromCode("es") == Locale::Es);
@@ -233,6 +246,30 @@ void TestNdsStaticAndAnimatedDsiBannerDecode() {
     ++gPassed;
 }
 
+void TestSharedSchemasAndGoldenFixtures() {
+    using namespace aura;
+    auto readAll = [](const char* rel) -> std::string {
+        std::ifstream ifs(rel);
+        std::ostringstream buf;
+        buf << ifs.rdbuf();
+        return buf.str();
+    };
+
+    std::string settingsJson = readAll("schemas/golden/settings_golden.json");
+    CHECK(!settingsJson.empty());
+    CHECK(ValidateSettingsJsonKeys(settingsJson));
+
+    std::string themeJson = readAll("schemas/golden/theme_golden.json");
+    CHECK(!themeJson.empty());
+    CHECK(ValidateThemeJsonKeys(themeJson));
+    CHECK(ParseThemeJson(themeJson, "sakura").has_value());
+
+    std::string backlogJson = readAll("schemas/golden/backlog_golden.json");
+    CHECK(!backlogJson.empty());
+    CHECK(ValidateBacklogJsonKeys(backlogJson));
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -242,6 +279,7 @@ int main() {
     TestGiftUnwrap4BeatSequence();
     TestMetadataPathsAndHelpers();
     TestNdsStaticAndAnimatedDsiBannerDecode();
+    TestSharedSchemasAndGoldenFixtures();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

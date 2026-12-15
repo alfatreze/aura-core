@@ -1,0 +1,15 @@
+{
+  "themeId": "sakura",
+  "darkModeOverride": 0,
+  "accentPreset": 0,
+  "petalDensity": 2,
+  "depth3dPercent": 80,
+  "glassPrismHero": true,
+  "frostedGlass": true,
+  "lumaAutoboot": true,
+  "kioskMode": false,
+  "guestPin": "1234",
+  "locale": "en",
+  "highContrast": false,
+  "reducedMotion": false
+}

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuraPushV2Vector",
+  "type": "object",
+  "required": [
+    "version",
+    "kind",
+    "filename",
+    "payloadSize",
+    "titleIdHex",
+    "nonceHex",
+    "payloadSha256Hex",
+    "pairingCode",
+    "headerHmacHex",
+    "header96Hex"
+  ],
+  "properties": {
+    "version": { "type": "integer", "const": 2 },
+    "kind": { "type": "integer", "minimum": 1, "maximum": 4 },
+    "filename": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "payloadSize": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "titleIdHex": { "type": "string", "pattern": "^[0-9A-Fa-f]{16}$" },
+    "nonceHex": { "type": "string", "pattern": "^[0-9A-Fa-f]{16}$" },
+    "payloadSha256Hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "pairingCode": { "type": "string", "pattern": "^[0-9]{6}$" },
+    "headerHmacHex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "header96Hex": { "type": "string", "pattern": "^[0-9a-f]{192}$" }
+  }
+}

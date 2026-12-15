@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "0004000000030800",
+      "ribbon": "playing"
+    },
+    {
+      "id": "00040000001B5000",
+      "ribbon": "completed_100"
+    },
+    {
+      "id": "/roms/nds/Chrono Trigger.nds",
+      "ribbon": "backlog"
+    }
+  ]
+}

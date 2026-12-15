@@ -13,6 +13,46 @@ enum class EcosystemPlatform : uint8_t {
     NtrPico = 1,  // Uses /_pico/ primary root for DSpico / Pico-Loader compatibility
 };
 
+enum class BacklogRibbon : uint8_t {
+    None = 0,
+    Playing = 1,
+    Beaten = 2,
+    Completed100 = 3,
+    Backlog = 4,
+};
+
+inline const char* BacklogRibbonLabel(BacklogRibbon ribbon) {
+    switch (ribbon) {
+        case BacklogRibbon::Playing:      return "Playing";
+        case BacklogRibbon::Beaten:       return "Beaten";
+        case BacklogRibbon::Completed100: return "100%";
+        case BacklogRibbon::Backlog:      return "Backlog";
+        default:                          return "None";
+    }
+}
+
+inline const char* BacklogRibbonSlug(BacklogRibbon ribbon) {
+    switch (ribbon) {
+        case BacklogRibbon::Playing:      return "playing";
+        case BacklogRibbon::Beaten:       return "beaten";
+        case BacklogRibbon::Completed100: return "completed_100";
+        case BacklogRibbon::Backlog:      return "backlog";
+        default:                          return "none";
+    }
+}
+
+inline BacklogRibbon ParseBacklogRibbon(std::string_view slug) {
+    if (slug == "playing") return BacklogRibbon::Playing;
+    if (slug == "beaten") return BacklogRibbon::Beaten;
+    if (slug == "completed_100" || slug == "100%") return BacklogRibbon::Completed100;
+    if (slug == "backlog") return BacklogRibbon::Backlog;
+    return BacklogRibbon::None;
+}
+
+inline BacklogRibbon NextBacklogRibbon(BacklogRibbon ribbon) {
+    return static_cast<BacklogRibbon>((static_cast<uint8_t>(ribbon) + 1) % 5);
+}
+
 struct AuraPaths {
     static constexpr const char* CTR_ROOT = "/_aura";
     static constexpr const char* PICO_ROOT = "/_pico";
@@ -49,6 +89,22 @@ struct AuraPaths {
     static std::string BackupsDir(EcosystemPlatform plat) {
         return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/backups";
     }
+
+    static std::string BacklogPath(EcosystemPlatform plat) {
+        return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/backlog.json";
+    }
+
+    static std::string CheckpointSavesDir() {
+        return "/3ds/Checkpoint/saves";
+    }
+
+    static std::string CheckpointExtDataDir() {
+        return "/3ds/Checkpoint/extdata";
+    }
+
+    static std::string Covers3dsDir() {
+        return std::string(CTR_ROOT) + "/covers/3ds";
+    }
 };
 
 struct AuraSettings {
@@ -61,6 +117,7 @@ struct AuraSettings {
     bool frostedGlass = true;
     bool lumaAutoboot = true;
     bool kioskMode = false;
+    std::string guestPin = "1234";
     std::string locale = "en";
     bool highContrast = false;
     bool reducedMotion = false;
@@ -70,6 +127,16 @@ struct AuraSettings {
         if (accentPreset > 6) accentPreset = 0;
         if (petalDensity > 3) petalDensity = 2;
         if (depth3dPercent > 100) depth3dPercent = 100;
+        if (guestPin.size() != 4) {
+            guestPin = "1234";
+        } else {
+            for (char c : guestPin) {
+                if (c < '0' || c > '9') {
+                    guestPin = "1234";
+                    break;
+                }
+            }
+        }
         if (locale != "en" && locale != "es" && locale != "ja" && locale != "fr" && locale != "de") {
             locale = "en";
         }
