@@ -1,3 +1,5 @@
+#include "aura/aura_atomic_fs.h"
+#include "aura/aura_resolve_save.h"
 #include "aura/backdrop_fx.hpp"
 #include "aura/color.hpp"
 #include "aura/gift_unwrap.hpp"
@@ -388,6 +390,61 @@ void TestBackdropFxParsingClampingAndFallbacks() {
     ++gPassed;
 }
 
+void TestPhase0AtomicFsAndSaveResolver() {
+    using namespace aura;
+    // 1. Atomic write, replace, and crash recovery (.bak restoration)
+    const std::string base = "/tmp/aura_atomic_test.txt";
+    const std::string bak = base + ".bak";
+    const std::string part = base + ".part";
+    std::remove(base.c_str());
+    std::remove(bak.c_str());
+    std::remove(part.c_str());
+
+    CHECK(aura_atomic_write_bytes(base.c_str(), "v1_data", 7));
+    CHECK(aura_fs_file_exists(base.c_str()));
+    CHECK(!aura_fs_file_exists(bak.c_str()));
+    CHECK(!aura_fs_file_exists(part.c_str()));
+
+    CHECK(aura_atomic_write_bytes(base.c_str(), "v2_updated", 10));
+    CHECK(!aura_fs_file_exists(bak.c_str()));
+
+    // Simulate power loss after dst -> dst.bak before part -> dst completed:
+    std::rename(base.c_str(), bak.c_str());
+    {
+        FILE* pf = std::fopen(part.c_str(), "wb");
+        CHECK(pf != nullptr);
+        std::fwrite("partial", 1, 7, pf);
+        std::fclose(pf);
+    }
+    CHECK(!aura_fs_file_exists(base.c_str()));
+    CHECK(aura_recover_atomic_file(base.c_str()));
+    CHECK(aura_fs_file_exists(base.c_str()));
+    CHECK(!aura_fs_file_exists(bak.c_str()));
+    CHECK(!aura_fs_file_exists(part.c_str()));
+    std::remove(base.c_str());
+
+    // 2. Deterministic DS save resolver: Owner empty vs secondary collision-free ASCII
+    char outSav[128]{};
+    CHECK(aura_resolve_save(true, "owner001", "AENE", "/roms/nds/Electroplankton.nds", outSav, sizeof(outSav)));
+    CHECK(outSav[0] == '\0');
+
+    CHECK(aura_resolve_effective_ds_sav_path(true, "owner001", "AENE", "sdmc:/roms/nds/Electroplankton.nds", outSav, sizeof(outSav)));
+    CHECK(std::string(outSav) == "/roms/nds/Electroplankton.sav");
+
+    char hackA[128]{}, hackB[128]{};
+    CHECK(aura_resolve_save(false, "p2alice", "ADAJ", "/roms/nds/Pokemon Diamond (USA).nds", hackA, sizeof(hackA)));
+    CHECK(aura_resolve_save(false, "p2alice", "ADAJ", "/roms/nds/Pokemon Diamond (Hack).nds", hackB, sizeof(hackB)));
+    CHECK(std::string(hackA).rfind("/_aura/p/p2alice/nds/ADAJ_", 0) == 0);
+    CHECK(std::string(hackA) != std::string(hackB));
+    CHECK(std::strlen(hackA) < 64);
+
+    // Strip sd:/sdmc:/fat: produces identical hash for same SD path
+    char hackC[128]{};
+    CHECK(aura_resolve_save(false, "p2alice", "ADAJ", "sdmc:/roms/nds/Pokemon Diamond (USA).nds", hackC, sizeof(hackC)));
+    CHECK(std::string(hackA) == std::string(hackC));
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -399,6 +456,7 @@ int main() {
     TestNdsStaticAndAnimatedDsiBannerDecode();
     TestSharedSchemasAndGoldenFixtures();
     TestBackdropFxParsingClampingAndFallbacks();
+    TestPhase0AtomicFsAndSaveResolver();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
