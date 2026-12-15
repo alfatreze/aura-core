@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -122,8 +123,8 @@ private:
     }
 };
 
-inline void EnsureDirTree(const std::string& path) {
-    if (path.empty()) return;
+inline bool EnsureDirTree(const std::string& path) {
+    if (path.empty()) return false;
     std::string cur;
     size_t start = 0;
     if (path.rfind("sdmc:/", 0) == 0) {
@@ -139,11 +140,17 @@ inline void EnsureDirTree(const std::string& path) {
         if (!part.empty()) {
             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
             cur += part;
-            mkdir(cur.c_str(), 0777);
+            if (mkdir(cur.c_str(), 0777) != 0 && errno != EEXIST) {
+                struct stat st{};
+                if (stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+                    return false;
+                }
+            }
         }
         if (slash == std::string::npos) break;
         start = slash + 1;
     }
+    return true;
 }
 
 inline bool DirExists(const std::string& path) {
@@ -153,14 +160,16 @@ inline bool DirExists(const std::string& path) {
 
 inline bool RemoveDirRecursive(const std::string& path) {
     DIR* dir = opendir(path.c_str());
-    if (!dir) return true;
+    if (!dir) {
+        return errno == ENOENT;
+    }
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
         std::string child = path + "/" + ent->d_name;
         struct stat st{};
-        if (stat(child.c_str(), &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
+        if (lstat(child.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
             RemoveDirRecursive(child);
         } else {
             std::remove(child.c_str());
@@ -168,6 +177,15 @@ inline bool RemoveDirRecursive(const std::string& path) {
     }
     closedir(dir);
     return rmdir(path.c_str()) == 0;
+}
+
+inline bool IsIgnoredHostMetadataName(const char* name) {
+    if (!name) return true;
+    return std::strncmp(name, "._", 2) == 0 ||
+           std::strcmp(name, ".Spotlight-V100") == 0 ||
+           std::strcmp(name, ".DS_Store") == 0 ||
+           std::strcmp(name, ".Trashes") == 0 ||
+           std::strcmp(name, ".fseventsd") == 0;
 }
 
 inline std::string ReadTextFile(const std::string& path) {
@@ -184,11 +202,82 @@ inline std::string ReadTextFile(const std::string& path) {
     return out;
 }
 
+inline bool IsCanonicalHexN(std::string_view s, size_t n) {
+    if (s.size() != n) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string ToUpperAscii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    }
+    return out;
+}
+
+inline std::string ToLowerAscii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+}
+
+inline bool IsStrictUid8Token(std::string_view s) {
+    if (s.empty() || s.size() > 8) return false;
+    for (char c : s) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool ParseHex16Strict(std::string_view s, uint64_t& outTid) {
+    if (!IsCanonicalHexN(s, 16)) return false;
+    uint64_t tid = 0;
+    for (char c : s) {
+        tid <<= 4;
+        if (c >= '0' && c <= '9') tid |= static_cast<uint64_t>(c - '0');
+        else if (c >= 'A' && c <= 'F') tid |= static_cast<uint64_t>(c - 'A' + 10);
+        else tid |= static_cast<uint64_t>(c - 'a' + 10);
+    }
+    if (tid == 0) return false;
+    outTid = tid;
+    return true;
+}
+
+inline bool IsValidJournalPhase(std::string_view p) {
+    return p == "PREPARING" || p == "STAGED_A" || p == "COMMITTING_B" ||
+           p == "COMMITTED_B" || p == "FINALIZING";
+}
+
 }  // namespace swap_detail
 
 struct SaveFileEntry {
-    std::string relPath;  // Leading '/', e.g. "/main.dat" or "/subdir/save.bin"
+    std::string relPath;  // Leading '/', e.g. "/main.dat" or "/subdir"
     std::vector<uint8_t> data;
+    bool isDir = false;
+};
+
+struct SaveSnapshotManifest {
+    uint32_t schemaVersion = 2;
+    std::string titleIdHex;
+    uint32_t fileCount = 0;
+    uint32_t dirCount = 0;
+    uint64_t totalBytes = 0;
+    std::string sha256;
+};
+
+enum class ProfileSnapshotState : uint8_t {
+    Absent = 0,
+    Valid,
+    UnreadableOrCorrupt,
 };
 
 struct ActiveSaveOwnerRecord {
@@ -198,7 +287,9 @@ struct ActiveSaveOwnerRecord {
 };
 
 struct SwapJournalRecord {
-    std::string state;  // "RESTORING"
+    uint32_t schemaVersion = 2;
+    std::string state;  // Legacy compatibility label (e.g. "RESTORING")
+    std::string phase;  // "PREPARING" | "STAGED_A" | "COMMITTING_B" | "COMMITTED_B" | "FINALIZING"
     std::string titleIdHex;
     uint64_t titleId = 0;
     uint8_t mediaType = 1;
@@ -216,6 +307,16 @@ enum class SwapOutcome : uint8_t {
     DuplicateDataUnsupported,
     QuarantinedNeedsOwnerChoice,
     StepFailed,
+    BlockedByRecovery,
+    CorruptIncomingSnapshot,
+    StaleOwnerNeedsRetry,
+};
+
+enum class RecoverOutcome : uint8_t {
+    Clean = 0,
+    FinalizedForward,
+    RolledBack,
+    BlockedNeedsIntervention,
 };
 
 struct SwapResult {
@@ -250,17 +351,32 @@ inline std::string FormatTitleId16Hex(uint64_t titleId) {
 
 inline std::string ComputeSaveFingerprint(std::vector<SaveFileEntry> files) {
     std::sort(files.begin(), files.end(), [](const SaveFileEntry& a, const SaveFileEntry& b) {
-        return a.relPath < b.relPath;
+        if (a.relPath != b.relPath) return a.relPath < b.relPath;
+        return static_cast<int>(a.isDir) < static_cast<int>(b.isDir);
     });
     swap_detail::Sha256 sha;
     for (const auto& f : files) {
-        sha.Update(f.relPath.data(), f.relPath.size());
-        uint8_t sep = 0;
-        sha.Update(&sep, 1);
-        uint64_t sz = static_cast<uint64_t>(f.data.size());
-        sha.Update(&sz, sizeof(sz));
-        if (!f.data.empty()) {
-            sha.Update(f.data.data(), f.data.size());
+        if (f.isDir) {
+            const uint8_t tag = 'D';
+            sha.Update(&tag, 1);
+            sha.Update(f.relPath.data(), f.relPath.size());
+            const uint8_t sep = 0;
+            sha.Update(&sep, 1);
+        } else {
+            const uint8_t tag = 'F';
+            sha.Update(&tag, 1);
+            sha.Update(f.relPath.data(), f.relPath.size());
+            const uint8_t sep = 0;
+            sha.Update(&sep, 1);
+            uint64_t sz = static_cast<uint64_t>(f.data.size());
+            uint8_t le[8]{};
+            for (int i = 0; i < 8; ++i) {
+                le[i] = static_cast<uint8_t>((sz >> (i * 8)) & 0xFFu);
+            }
+            sha.Update(le, 8);
+            if (!f.data.empty()) {
+                sha.Update(f.data.data(), f.data.size());
+            }
         }
     }
     auto digest = sha.Final();
@@ -274,52 +390,234 @@ inline std::string ComputeSaveFingerprint(std::vector<SaveFileEntry> files) {
     return hex;
 }
 
-inline bool CollectSdSaveTree(const std::string& rootDir, const std::string& relPrefix, std::vector<SaveFileEntry>& outFiles) {
+inline bool CollectSdSaveTree(
+    const std::string& rootDir,
+    const std::string& relPrefix,
+    std::vector<SaveFileEntry>& outFiles,
+    std::string* outError = nullptr,
+    int depth = 0) {
+
+    auto fail = [&](std::string msg) -> bool {
+        if (outError) *outError = std::move(msg);
+        return false;
+    };
+
+    if (depth > 12) {
+        return fail("Save tree exceeds maximum depth (12)");
+    }
+
+    struct stat rootSt{};
+    if (lstat(rootDir.c_str(), &rootSt) != 0) {
+        return fail("Failed stat on save directory: " + rootDir);
+    }
+    if (S_ISLNK(rootSt.st_mode) || !S_ISDIR(rootSt.st_mode)) {
+        return fail("Save tree path is not a regular directory: " + rootDir);
+    }
+
     DIR* dir = opendir(rootDir.c_str());
-    if (!dir) return false;
+    if (!dir) {
+        return fail("Failed opening save directory: " + rootDir);
+    }
+
+    uint32_t nonIgnoredChildren = 0;
     struct dirent* ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) {
+                closedir(dir);
+                return fail("Directory enumeration error in: " + rootDir);
+            }
+            break;
+        }
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
-        if (std::strncmp(ent->d_name, "._", 2) == 0) continue;
+        if (swap_detail::IsIgnoredHostMetadataName(ent->d_name)) continue;
+
+        ++nonIgnoredChildren;
         std::string full = rootDir + "/" + ent->d_name;
         std::string rel = relPrefix + "/" + ent->d_name;
+
         struct stat st{};
-        if (stat(full.c_str(), &st) != 0) continue;
+        if (lstat(full.c_str(), &st) != 0) {
+            closedir(dir);
+            return fail("Failed lstat on save entry: " + full);
+        }
+        if (S_ISLNK(st.st_mode)) {
+            closedir(dir);
+            return fail("Symlink rejected in save tree: " + full);
+        }
+
         if (S_ISDIR(st.st_mode)) {
-            CollectSdSaveTree(full, rel, outFiles);
+            if (!CollectSdSaveTree(full, rel, outFiles, outError, depth + 1)) {
+                closedir(dir);
+                return false;
+            }
         } else if (S_ISREG(st.st_mode)) {
+            if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > (128ULL * 1024ULL * 1024ULL)) {
+                closedir(dir);
+                return fail("Unreasonable save file size at: " + full);
+            }
+            const size_t expectedSize = static_cast<size_t>(st.st_size);
             FILE* f = std::fopen(full.c_str(), "rb");
-            if (!f) continue;
+            if (!f) {
+                closedir(dir);
+                return fail("Failed opening save file: " + full);
+            }
             SaveFileEntry entry;
             entry.relPath = std::move(rel);
-            entry.data.resize(static_cast<size_t>(st.st_size));
-            if (!entry.data.empty()) {
-                size_t got = std::fread(entry.data.data(), 1, entry.data.size(), f);
-                entry.data.resize(got);
+            entry.isDir = false;
+            entry.data.resize(expectedSize);
+
+            size_t totalRead = 0;
+            while (totalRead < expectedSize) {
+                size_t got = std::fread(entry.data.data() + totalRead, 1, expectedSize - totalRead, f);
+                if (got == 0) {
+                    std::fclose(f);
+                    closedir(dir);
+                    return fail("Short read while reading save file: " + full);
+                }
+                totalRead += got;
             }
-            std::fclose(f);
+            unsigned char extra = 0;
+            if (std::fread(&extra, 1, 1, f) != 0 || std::ferror(f)) {
+                std::fclose(f);
+                closedir(dir);
+                return fail("Trailing bytes or read error on save file: " + full);
+            }
+            if (std::fclose(f) != 0) {
+                closedir(dir);
+                return fail("Close error reading save file: " + full);
+            }
             outFiles.push_back(std::move(entry));
+        } else {
+            closedir(dir);
+            return fail("Unsupported special file type in save tree: " + full);
         }
     }
     closedir(dir);
+
+    if (!relPrefix.empty() && nonIgnoredChildren == 0) {
+        SaveFileEntry emptyDir;
+        emptyDir.relPath = relPrefix;
+        emptyDir.isDir = true;
+        outFiles.push_back(std::move(emptyDir));
+    }
     return true;
 }
 
 inline bool WriteSdSaveTree(const std::string& rootDir, const std::vector<SaveFileEntry>& files) {
-    swap_detail::EnsureDirTree(rootDir);
+    if (!swap_detail::EnsureDirTree(rootDir)) return false;
     for (const auto& f : files) {
         std::string rel = f.relPath;
         if (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
-        if (rel.empty() || rel.find("..") != std::string::npos) continue;
+        if (rel.empty() || rel.find("..") != std::string::npos) return false;
         std::string dst = rootDir + "/" + rel;
+        if (f.isDir) {
+            if (!swap_detail::EnsureDirTree(dst)) return false;
+            continue;
+        }
         size_t slash = dst.find_last_of('/');
         if (slash != std::string::npos) {
-            swap_detail::EnsureDirTree(dst.substr(0, slash));
+            if (!swap_detail::EnsureDirTree(dst.substr(0, slash))) return false;
         }
         if (!aura_atomic_write_bytes(dst.c_str(), f.data.data(), f.data.size())) {
             return false;
         }
     }
+    return true;
+}
+
+inline SaveSnapshotManifest BuildSnapshotManifest(
+    const std::string& titleIdHex,
+    const std::vector<SaveFileEntry>& files,
+    const std::string& sha256Hex) {
+    SaveSnapshotManifest m;
+    m.schemaVersion = 2;
+    m.titleIdHex = swap_detail::ToUpperAscii(titleIdHex);
+    m.sha256 = swap_detail::ToLowerAscii(sha256Hex);
+    for (const auto& f : files) {
+        if (f.isDir) {
+            ++m.dirCount;
+        } else {
+            ++m.fileCount;
+            m.totalBytes += static_cast<uint64_t>(f.data.size());
+        }
+    }
+    return m;
+}
+
+inline bool WriteSnapshotManifest(const std::string& path, const SaveSnapshotManifest& m) {
+    size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && !swap_detail::EnsureDirTree(path.substr(0, slash))) {
+        return false;
+    }
+    char buf[512];
+    int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\n"
+        "  \"schemaVersion\": 2,\n"
+        "  \"titleIdHex\": \"%s\",\n"
+        "  \"fileCount\": %u,\n"
+        "  \"dirCount\": %u,\n"
+        "  \"totalBytes\": %llu,\n"
+        "  \"sha256\": \"%s\"\n"
+        "}\n",
+        m.titleIdHex.c_str(),
+        static_cast<unsigned>(m.fileCount),
+        static_cast<unsigned>(m.dirCount),
+        static_cast<unsigned long long>(m.totalBytes),
+        m.sha256.c_str());
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return false;
+    return aura_atomic_write_bytes(path.c_str(), buf, static_cast<size_t>(n));
+}
+
+inline bool ParseSnapshotManifest(const std::string& json, SaveSnapshotManifest& out) {
+    size_t pos = detail::SkipWs(json, 0);
+    if (pos >= json.size() || json[pos] != '{') return false;
+    ++pos;
+    SaveSnapshotManifest m;
+    m.schemaVersion = 0;
+    bool hasFileCount = false;
+    bool hasDirCount = false;
+    bool hasTotalBytes = false;
+    while (pos < json.size()) {
+        pos = detail::SkipWs(json, pos);
+        if (pos >= json.size()) return false;
+        if (json[pos] == '}') { ++pos; break; }
+        if (json[pos] == ',') { ++pos; continue; }
+        std::string k;
+        if (!detail::ParseJsonString(json, pos, k)) return false;
+        pos = detail::SkipWs(json, pos);
+        if (pos >= json.size() || json[pos] != ':') return false;
+        ++pos;
+        pos = detail::SkipWs(json, pos);
+        if (k == "schemaVersion" || k == "fileCount" || k == "dirCount" || k == "totalBytes") {
+            if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return false;
+            uint64_t uv = 0;
+            while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+                uv = uv * 10ULL + static_cast<uint64_t>(json[pos] - '0');
+                ++pos;
+            }
+            if (k == "schemaVersion") m.schemaVersion = static_cast<uint32_t>(uv);
+            else if (k == "fileCount") { m.fileCount = static_cast<uint32_t>(uv); hasFileCount = true; }
+            else if (k == "dirCount") { m.dirCount = static_cast<uint32_t>(uv); hasDirCount = true; }
+            else { m.totalBytes = uv; hasTotalBytes = true; }
+        } else if (pos < json.size() && json[pos] == '"') {
+            std::string sv;
+            if (!detail::ParseJsonString(json, pos, sv)) return false;
+            if (k == "titleIdHex") m.titleIdHex = swap_detail::ToUpperAscii(sv);
+            else if (k == "sha256") m.sha256 = swap_detail::ToLowerAscii(sv);
+        } else {
+            if (!detail::SkipJsonValue(json, pos)) return false;
+        }
+    }
+    if (m.schemaVersion != 2 || !swap_detail::IsCanonicalHexN(m.titleIdHex, 16) ||
+        !swap_detail::IsCanonicalHexN(m.sha256, 64) ||
+        !hasFileCount || !hasDirCount || !hasTotalBytes) {
+        return false;
+    }
+    out = std::move(m);
     return true;
 }
 
@@ -360,11 +658,11 @@ inline std::vector<ActiveSaveOwnerRecord> ParseActiveSaveOwners(const std::strin
                     ++pos;
                     std::string rv;
                     if (!detail::ParseJsonString(json, pos, rv)) break;
-                    if (rk == "titleIdHex") rec.titleIdHex = rv;
+                    if (rk == "titleIdHex") rec.titleIdHex = swap_detail::ToUpperAscii(rv);
                     else if (rk == "ownerUid") rec.ownerUid = SanitizeProfileUid8(rv);
-                    else if (rk == "sha256" || rk == "sha256Hex") rec.sha256Hex = rv;
+                    else if (rk == "sha256" || rk == "sha256Hex") rec.sha256Hex = swap_detail::ToLowerAscii(rv);
                 }
-                if (!rec.titleIdHex.empty() && !rec.ownerUid.empty()) {
+                if (swap_detail::IsCanonicalHexN(rec.titleIdHex, 16) && !rec.ownerUid.empty()) {
                     out.push_back(std::move(rec));
                 }
             }
@@ -377,11 +675,12 @@ inline std::vector<ActiveSaveOwnerRecord> ParseActiveSaveOwners(const std::strin
 
 inline bool SaveActiveSaveOwners(const std::string& path, const std::vector<ActiveSaveOwnerRecord>& recs) {
     size_t slash = path.find_last_of('/');
-    if (slash != std::string::npos) swap_detail::EnsureDirTree(path.substr(0, slash));
+    if (slash != std::string::npos && !swap_detail::EnsureDirTree(path.substr(0, slash))) return false;
     std::string out = "{\n  \"schemaVersion\": 1,\n  \"titles\": [\n";
     for (size_t i = 0; i < recs.size(); ++i) {
-        out += "    { \"titleIdHex\": \"" + recs[i].titleIdHex + "\", \"ownerUid\": \"" +
-               SanitizeProfileUid8(recs[i].ownerUid) + "\", \"sha256\": \"" + recs[i].sha256Hex + "\" }";
+        out += "    { \"titleIdHex\": \"" + swap_detail::ToUpperAscii(recs[i].titleIdHex) +
+               "\", \"ownerUid\": \"" + SanitizeProfileUid8(recs[i].ownerUid) +
+               "\", \"sha256\": \"" + swap_detail::ToLowerAscii(recs[i].sha256Hex) + "\" }";
         if (i + 1 < recs.size()) out += ",";
         out += "\n";
     }
@@ -394,10 +693,17 @@ inline bool ParseSwapJournal(const std::string& json, SwapJournalRecord& out) {
     if (pos >= json.size() || json[pos] != '{') return false;
     ++pos;
     SwapJournalRecord j;
+    j.schemaVersion = 0;
+    j.mediaType = 0;
+    std::string rawFrom;
+    std::string rawTo;
+    bool hasFileCount = false;
+    bool sawCloseBrace = false;
+
     while (pos < json.size()) {
         pos = detail::SkipWs(json, pos);
         if (pos >= json.size()) return false;
-        if (json[pos] == '}') break;
+        if (json[pos] == '}') { ++pos; sawCloseBrace = true; break; }
         if (json[pos] == ',') { ++pos; continue; }
         std::string k;
         if (!detail::ParseJsonString(json, pos, k)) return false;
@@ -405,37 +711,72 @@ inline bool ParseSwapJournal(const std::string& json, SwapJournalRecord& out) {
         if (pos >= json.size() || json[pos] != ':') return false;
         ++pos;
         pos = detail::SkipWs(json, pos);
-        if (k == "mediaType" || k == "fileCount") {
-            int iv = 0;
-            if (!detail::ParseJsonInt(json, pos, iv)) return false;
-            if (k == "mediaType") j.mediaType = static_cast<uint8_t>(std::max(0, iv));
-            else j.fileCount = static_cast<uint32_t>(std::max(0, iv));
-        } else {
+        if (k == "schemaVersion" || k == "mediaType" || k == "fileCount") {
+            int iv = -1;
+            if (!detail::ParseJsonInt(json, pos, iv) || iv < 0) return false;
+            if (k == "schemaVersion") j.schemaVersion = static_cast<uint32_t>(iv);
+            else if (k == "mediaType") j.mediaType = static_cast<uint8_t>(iv);
+            else { j.fileCount = static_cast<uint32_t>(iv); hasFileCount = true; }
+        } else if (pos < json.size() && json[pos] == '"') {
             std::string sv;
             if (!detail::ParseJsonString(json, pos, sv)) return false;
             if (k == "state") j.state = sv;
-            else if (k == "titleIdHex") {
-                j.titleIdHex = sv;
-                j.titleId = std::strtoull(sv.c_str(), nullptr, 16);
-            } else if (k == "fromUid") j.fromUid = SanitizeProfileUid8(sv);
-            else if (k == "toUid") j.toUid = SanitizeProfileUid8(sv);
+            else if (k == "phase") j.phase = sv;
+            else if (k == "titleIdHex") j.titleIdHex = sv;
+            else if (k == "fromUid") rawFrom = sv;
+            else if (k == "toUid") rawTo = sv;
             else if (k == "outgoingSha256") j.outgoingSha256 = sv;
             else if (k == "incomingSha256") j.incomingSha256 = sv;
+        } else {
+            return false;
         }
     }
-    if (j.titleIdHex.empty() || j.fromUid.empty() || j.toUid.empty()) return false;
+
+    pos = detail::SkipWs(json, pos);
+    if (!sawCloseBrace || pos != json.size()) return false;
+    if (j.schemaVersion != 2) return false;
+    if (!swap_detail::IsValidJournalPhase(j.phase)) return false;
+    if (j.mediaType != 1) return false;
+    if (!hasFileCount) return false;
+    if (!swap_detail::ParseHex16Strict(j.titleIdHex, j.titleId)) return false;
+    j.titleIdHex = FormatTitleId16Hex(j.titleId);
+
+    if (!swap_detail::IsStrictUid8Token(rawFrom) || !swap_detail::IsStrictUid8Token(rawTo)) return false;
+    j.fromUid = swap_detail::ToLowerAscii(rawFrom);
+    j.toUid = swap_detail::ToLowerAscii(rawTo);
+    if (j.fromUid == j.toUid) return false;
+
+    if (!swap_detail::IsCanonicalHexN(j.outgoingSha256, 64) ||
+        !swap_detail::IsCanonicalHexN(j.incomingSha256, 64)) {
+        return false;
+    }
+    j.outgoingSha256 = swap_detail::ToLowerAscii(j.outgoingSha256);
+    j.incomingSha256 = swap_detail::ToLowerAscii(j.incomingSha256);
+
     out = std::move(j);
     return true;
 }
 
 inline bool WriteSwapJournal(const std::string& path, const SwapJournalRecord& j) {
+    if (!swap_detail::IsValidJournalPhase(j.phase) ||
+        !swap_detail::IsStrictUid8Token(j.fromUid) ||
+        !swap_detail::IsStrictUid8Token(j.toUid) ||
+        j.fromUid == j.toUid ||
+        j.mediaType != 1 ||
+        !swap_detail::IsCanonicalHexN(j.titleIdHex, 16) ||
+        !swap_detail::IsCanonicalHexN(j.outgoingSha256, 64) ||
+        !swap_detail::IsCanonicalHexN(j.incomingSha256, 64)) {
+        return false;
+    }
     size_t slash = path.find_last_of('/');
-    if (slash != std::string::npos) swap_detail::EnsureDirTree(path.substr(0, slash));
+    if (slash != std::string::npos && !swap_detail::EnsureDirTree(path.substr(0, slash))) return false;
     char buf[1024];
-    std::snprintf(
+    int n = std::snprintf(
         buf, sizeof(buf),
         "{\n"
+        "  \"schemaVersion\": 2,\n"
         "  \"state\": \"%s\",\n"
+        "  \"phase\": \"%s\",\n"
         "  \"titleIdHex\": \"%s\",\n"
         "  \"mediaType\": %u,\n"
         "  \"fromUid\": \"%s\",\n"
@@ -444,15 +785,17 @@ inline bool WriteSwapJournal(const std::string& path, const SwapJournalRecord& j
         "  \"incomingSha256\": \"%s\",\n"
         "  \"fileCount\": %u\n"
         "}\n",
-        j.state.c_str(),
-        j.titleIdHex.c_str(),
+        j.state.empty() ? "RESTORING" : j.state.c_str(),
+        j.phase.c_str(),
+        swap_detail::ToUpperAscii(j.titleIdHex).c_str(),
         static_cast<unsigned>(j.mediaType),
-        j.fromUid.c_str(),
-        j.toUid.c_str(),
-        j.outgoingSha256.c_str(),
-        j.incomingSha256.c_str(),
+        swap_detail::ToLowerAscii(j.fromUid).c_str(),
+        swap_detail::ToLowerAscii(j.toUid).c_str(),
+        swap_detail::ToLowerAscii(j.outgoingSha256).c_str(),
+        swap_detail::ToLowerAscii(j.incomingSha256).c_str(),
         static_cast<unsigned>(j.fileCount));
-    return aura_atomic_write_bytes(path.c_str(), buf, std::strlen(buf));
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return false;
+    return aura_atomic_write_bytes(path.c_str(), buf, static_cast<size_t>(n));
 }
 
 inline std::string ActiveSaveOwnersFile(const std::string& sdRoot) {
@@ -467,13 +810,188 @@ inline std::string CtrLaunchSessionFile(const std::string& sdRoot) {
 inline std::string Profile3dsTitleSaveDir(const std::string& sdRoot, const std::string& uid8, const std::string& tidHex) {
     return sdRoot + ProfilePaths::Ctr3dsSavesDir(SanitizeProfileUid8(uid8)) + "/" + tidHex;
 }
+inline std::string Profile3dsTitleMetaFile(const std::string& sdRoot, const std::string& uid8, const std::string& tidHex) {
+    return Profile3dsTitleSaveDir(sdRoot, uid8, tidHex) + ".meta.json";
+}
+
+/// @brief Stages and atomically writes a save snapshot directory + companion v2 manifest sidecar.
+inline bool WriteSnapshotWithManifestAtomic(
+    const std::string& targetDir,
+    const std::string& metaPath,
+    const std::string& titleIdHex,
+    const std::vector<SaveFileEntry>& files,
+    const std::string& expectedSha,
+    std::string& outError) {
+
+    const std::string stageDir = targetDir + ".incoming";
+    const std::string stageMeta = stageDir + ".meta.json";
+    const std::string bakDir = targetDir + ".bak";
+    const std::string bakMeta = bakDir + ".meta.json";
+
+    swap_detail::RemoveDirRecursive(stageDir);
+    std::remove(stageMeta.c_str());
+
+    if (!WriteSdSaveTree(stageDir, files)) {
+        swap_detail::RemoveDirRecursive(stageDir);
+        outError = "Failed staging save tree";
+        return false;
+    }
+
+    std::vector<SaveFileEntry> readback;
+    std::string readErr;
+    if (!CollectSdSaveTree(stageDir, "", readback, &readErr) ||
+        ComputeSaveFingerprint(readback) != expectedSha) {
+        swap_detail::RemoveDirRecursive(stageDir);
+        outError = "Snapshot readback verification mismatch" + (readErr.empty() ? "" : (": " + readErr));
+        return false;
+    }
+
+    SaveSnapshotManifest manifest = BuildSnapshotManifest(titleIdHex, readback, expectedSha);
+    if (!WriteSnapshotManifest(stageMeta, manifest)) {
+        swap_detail::RemoveDirRecursive(stageDir);
+        std::remove(stageMeta.c_str());
+        outError = "Failed writing snapshot manifest sidecar";
+        return false;
+    }
+
+    swap_detail::RemoveDirRecursive(bakDir);
+    std::remove(bakMeta.c_str());
+
+    struct stat dstSt{};
+    const bool hadDst = (lstat(targetDir.c_str(), &dstSt) == 0);
+    if (hadDst) {
+        if (std::rename(targetDir.c_str(), bakDir.c_str()) != 0) {
+            swap_detail::RemoveDirRecursive(stageDir);
+            std::remove(stageMeta.c_str());
+            outError = "Failed rotating previous snapshot to .bak";
+            return false;
+        }
+        if (aura_fs_file_exists(metaPath.c_str())) {
+            std::rename(metaPath.c_str(), bakMeta.c_str());
+        }
+    }
+
+    if (std::rename(stageDir.c_str(), targetDir.c_str()) != 0) {
+        if (hadDst && swap_detail::DirExists(bakDir)) {
+            std::rename(bakDir.c_str(), targetDir.c_str());
+            if (aura_fs_file_exists(bakMeta.c_str())) std::rename(bakMeta.c_str(), metaPath.c_str());
+        }
+        swap_detail::RemoveDirRecursive(stageDir);
+        std::remove(stageMeta.c_str());
+        outError = "Failed activating staged snapshot directory";
+        return false;
+    }
+
+    if (std::rename(stageMeta.c_str(), metaPath.c_str()) != 0) {
+        // Re-write manifest directly if cross-step rename failed while targetDir is live
+        WriteSnapshotManifest(metaPath, manifest);
+        std::remove(stageMeta.c_str());
+    }
+    return true;
+}
+
+inline ProfileSnapshotState LoadProfileSnapshotStrict(
+    const std::string& sdRoot,
+    const std::string& uid8,
+    const std::string& tidHex,
+    std::vector<SaveFileEntry>& outFiles,
+    std::string& outSha256,
+    std::string& outError) {
+
+    outFiles.clear();
+    outSha256.clear();
+    outError.clear();
+
+    const std::string targetDir = Profile3dsTitleSaveDir(sdRoot, uid8, tidHex);
+    const std::string metaPath = Profile3dsTitleMetaFile(sdRoot, uid8, tidHex);
+
+    AuraAtomicRecoverStatus metaRec = aura_recover_atomic_file_validated(
+        metaPath.c_str(), aura_validate_json_object_file, nullptr);
+    if (metaRec == AURA_RECOVER_BLOCKED_CORRUPT) {
+        outError = "Snapshot manifest is corrupt";
+        return ProfileSnapshotState::UnreadableOrCorrupt;
+    }
+
+    struct stat dirSt{};
+    errno = 0;
+    const int dirRc = lstat(targetDir.c_str(), &dirSt);
+    const int dirErr = errno;
+    if (dirRc != 0 && dirErr != ENOENT) {
+        outError = "Incoming save directory inaccessible";
+        return ProfileSnapshotState::UnreadableOrCorrupt;
+    }
+    const bool dirExists = (dirRc == 0);
+
+    struct stat metaSt{};
+    errno = 0;
+    const int metaRc = lstat(metaPath.c_str(), &metaSt);
+    const int metaErr = errno;
+    if (metaRc != 0 && metaErr != ENOENT) {
+        outError = "Snapshot manifest inaccessible";
+        return ProfileSnapshotState::UnreadableOrCorrupt;
+    }
+    const bool metaExists = (metaRc == 0);
+
+    if (!dirExists && !metaExists) {
+        outSha256 = ComputeSaveFingerprint(outFiles);
+        return ProfileSnapshotState::Absent;
+    }
+
+    if (!dirExists && metaExists) {
+        outError = "Snapshot manifest exists without save directory";
+        return ProfileSnapshotState::UnreadableOrCorrupt;
+    }
+
+    if (S_ISLNK(dirSt.st_mode) || !S_ISDIR(dirSt.st_mode)) {
+        outError = "Snapshot path is not a regular directory";
+        return ProfileSnapshotState::UnreadableOrCorrupt;
+    }
+
+    std::string collectErr;
+    if (!CollectSdSaveTree(targetDir, "", outFiles, &collectErr)) {
+        outFiles.clear();
+        outError = collectErr.empty() ? "Failed reading incoming save tree" : collectErr;
+        return ProfileSnapshotState::UnreadableOrCorrupt;
+    }
+
+    outSha256 = ComputeSaveFingerprint(outFiles);
+
+    if (metaExists) {
+        SaveSnapshotManifest m;
+        if (!ParseSnapshotManifest(swap_detail::ReadTextFile(metaPath), m)) {
+            outFiles.clear();
+            outError = "Corrupt snapshot manifest JSON";
+            return ProfileSnapshotState::UnreadableOrCorrupt;
+        }
+        uint32_t fc = 0, dc = 0;
+        uint64_t bytes = 0;
+        for (const auto& f : outFiles) {
+            if (f.isDir) ++dc;
+            else {
+                ++fc;
+                bytes += static_cast<uint64_t>(f.data.size());
+            }
+        }
+        if (m.titleIdHex != swap_detail::ToUpperAscii(tidHex) ||
+            m.fileCount != fc ||
+            m.dirCount != dc ||
+            m.totalBytes != bytes ||
+            m.sha256 != outSha256) {
+            outFiles.clear();
+            outError = "Incoming save tree failed manifest verification (truncated or modified)";
+            return ProfileSnapshotState::UnreadableOrCorrupt;
+        }
+    }
+
+    return ProfileSnapshotState::Valid;
+}
 
 /// @brief Records that an installed SD 3DS title was launched from Aura under uid8.
 inline bool RecordAuraCtrLaunchSession(const std::string& sdRoot, uint64_t titleId, const std::string& uidRaw) {
     if (titleId == 0) return false;
     const std::string uid8 = SanitizeProfileUid8(uidRaw);
     const std::string tidHex = FormatTitleId16Hex(titleId);
-    swap_detail::EnsureDirTree(sdRoot + "/_aura/profiles");
+    if (!swap_detail::EnsureDirTree(sdRoot + "/_aura/profiles")) return false;
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   "{\"titleId\":\"%s\",\"uid\":\"%s\",\"mediaType\":1}\n",
@@ -484,7 +1002,10 @@ inline bool RecordAuraCtrLaunchSession(const std::string& sdRoot, uint64_t title
 /// @brief On Aura boot, trusts live save changes made during an Aura-launched 3DS play session.
 inline bool ConsumeAndTrustPendingCtrLaunchSession(const std::string& sdRoot, ISaveSwapHost& host) {
     const std::string sPath = CtrLaunchSessionFile(sdRoot);
-    aura_recover_atomic_file(sPath.c_str());
+    if (aura_recover_atomic_file_validated(sPath.c_str(), aura_validate_json_object_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        return false;
+    }
     const std::string raw = swap_detail::ReadTextFile(sPath);
     if (raw.empty()) return false;
 
@@ -514,16 +1035,9 @@ inline bool ConsumeAndTrustPendingCtrLaunchSession(const std::string& sdRoot, IS
     }
     uid8 = SanitizeProfileUid8(uid8);
     std::remove(sPath.c_str());
-    if (tidHex.size() != 16 || uid8.empty()) return false;
-
     uint64_t titleId = 0;
-    for (char c : tidHex) {
-        titleId <<= 4;
-        if (c >= '0' && c <= '9') titleId |= static_cast<uint64_t>(c - '0');
-        else if (c >= 'A' && c <= 'F') titleId |= static_cast<uint64_t>(c - 'A' + 10);
-        else if (c >= 'a' && c <= 'f') titleId |= static_cast<uint64_t>(c - 'a' + 10);
-        else return false;
-    }
+    if (!swap_detail::ParseHex16Strict(tidHex, titleId) || uid8.empty()) return false;
+    tidHex = FormatTitleId16Hex(titleId);
 
     bool dup = false;
     std::string err;
@@ -533,6 +1047,10 @@ inline bool ConsumeAndTrustPendingCtrLaunchSession(const std::string& sdRoot, IS
 
     const std::string sha = ComputeSaveFingerprint(liveFiles);
     const std::string ownersPath = ActiveSaveOwnersFile(sdRoot);
+    if (aura_recover_atomic_file_validated(ownersPath.c_str(), aura_validate_json_object_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        return false;
+    }
     auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
     bool found = false;
     for (auto& r : owners) {
@@ -547,42 +1065,142 @@ inline bool ConsumeAndTrustPendingCtrLaunchSession(const std::string& sdRoot, IS
     return SaveActiveSaveOwners(ownersPath, owners);
 }
 
+inline bool AtomicQuarantineSaveTree(
+    const std::string& qDir,
+    const std::vector<SaveFileEntry>& files) {
+
+    const std::string stageDir = qDir + ".part";
+    swap_detail::RemoveDirRecursive(stageDir);
+    if (!WriteSdSaveTree(stageDir, files)) {
+        swap_detail::RemoveDirRecursive(stageDir);
+        return false;
+    }
+    const std::string expectedSha = ComputeSaveFingerprint(files);
+    std::vector<SaveFileEntry> verify;
+    if (!CollectSdSaveTree(stageDir, "", verify) || ComputeSaveFingerprint(verify) != expectedSha) {
+        swap_detail::RemoveDirRecursive(stageDir);
+        return false;
+    }
+    if (swap_detail::DirExists(qDir)) {
+        swap_detail::RemoveDirRecursive(stageDir);
+        return true;  // Already quarantined cleanly
+    }
+    if (std::rename(stageDir.c_str(), qDir.c_str()) != 0) {
+        swap_detail::RemoveDirRecursive(stageDir);
+        return false;
+    }
+    return true;
+}
+
 /// @brief Boot-time crash recovery for interrupted 3DS User SaveData swaps.
-inline bool RecoverInterruptedSwap(const std::string& sdRoot, ISaveSwapHost& host, std::string& outNote) {
-    std::string jPath = SwapJournalFile(sdRoot);
-    aura_recover_atomic_file(jPath.c_str());
-    std::string raw = swap_detail::ReadTextFile(jPath);
-    if (raw.empty()) {
+inline RecoverOutcome RecoverInterruptedSwapEx(
+    const std::string& sdRoot,
+    ISaveSwapHost& host,
+    std::string& outNote,
+    const std::string& quarantineStamp = "recovery") {
+
+    const std::string jPath = SwapJournalFile(sdRoot);
+    if (aura_recover_atomic_file_validated(jPath.c_str(), aura_validate_json_object_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        outNote = "Swap journal is corrupt — blocked cleanly leaving evidence intact";
+        return RecoverOutcome::BlockedNeedsIntervention;
+    }
+
+    if (!aura_fs_file_exists(jPath.c_str())) {
         outNote.clear();
-        return true;
+        return RecoverOutcome::Clean;
+    }
+
+    const std::string raw = swap_detail::ReadTextFile(jPath);
+    if (raw.empty()) {
+        outNote = "Swap journal is empty or unreadable — blocked cleanly";
+        return RecoverOutcome::BlockedNeedsIntervention;
     }
 
     SwapJournalRecord j;
     if (!ParseSwapJournal(raw, j)) {
-        std::remove(jPath.c_str());
-        outNote = "Removed malformed swap journal cleanly";
-        return false;
+        // P0-04: NEVER delete malformed journals or execute recursive cleanup on untrusted identities!
+        outNote = "Malformed swap journal preserved — recovery blocked";
+        return RecoverOutcome::BlockedNeedsIntervention;
     }
 
-    std::string ownersPath = ActiveSaveOwnersFile(sdRoot);
-    aura_recover_atomic_file(ownersPath.c_str());
+    const std::string ownersPath = ActiveSaveOwnersFile(sdRoot);
+    if (aura_recover_atomic_file_validated(ownersPath.c_str(), aura_validate_json_object_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        outNote = "active_save_owner.json is corrupt — recovery blocked";
+        return RecoverOutcome::BlockedNeedsIntervention;
+    }
     auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
 
-    std::vector<SaveFileEntry> liveFiles;
+    bool dup = false;
     std::string err;
-    std::string liveSha;
-    if (host.ExportLiveSaveFiles(j.titleId, j.mediaType, liveFiles, err)) {
-        liveSha = ComputeSaveFingerprint(liveFiles);
+    if (!host.CheckTitleEligibleAndDuplicateData(j.titleId, j.mediaType, dup, err) || !dup) {
+        outNote = "Target title ineligible during recovery — evidence preserved";
+        return RecoverOutcome::BlockedNeedsIntervention;
     }
 
-    const std::string fromDir = Profile3dsTitleSaveDir(sdRoot, j.fromUid, j.titleIdHex);
-    const std::string fromBak = fromDir + ".bak";
-    const std::string fromIncoming = fromDir + ".incoming";
+    std::vector<SaveFileEntry> liveFiles;
+    if (!host.ExportLiveSaveFiles(j.titleId, j.mediaType, liveFiles, err)) {
+        outNote = "Failed reading live archive during recovery — evidence preserved";
+        return RecoverOutcome::BlockedNeedsIntervention;
+    }
+    const std::string liveSha = ComputeSaveFingerprint(liveFiles);
 
-    if (!liveSha.empty() && liveSha == j.incomingSha256) {
-        // Step 4 committed before power loss in Step 5 or Step 6 -> complete forward safely!
+    // Strictly construct transaction-owned paths from validated canonical fields only
+    const std::string fromDir = Profile3dsTitleSaveDir(sdRoot, j.fromUid, j.titleIdHex);
+    const std::string fromMeta = Profile3dsTitleMetaFile(sdRoot, j.fromUid, j.titleIdHex);
+    const std::string fromBak = fromDir + ".bak";
+    const std::string fromBakMeta = fromBak + ".meta.json";
+    const std::string fromIncoming = fromDir + ".incoming";
+    const std::string fromIncomingMeta = fromIncoming + ".meta.json";
+
+    const bool matchesA = (liveSha == j.outgoingSha256);
+    const bool matchesB = (liveSha == j.incomingSha256);
+    const bool bothEqual = (j.outgoingSha256 == j.incomingSha256);
+
+    if (!matchesA && !matchesB) {
+        // P0-02: Live save holds an external third state C -> NEVER overwrite live or drop evidence!
+        const std::string qDir = sdRoot + ProfilePaths::QuarantineDir() + "/" + j.titleIdHex + "_rec" + quarantineStamp;
+        AtomicQuarantineSaveTree(qDir, liveFiles);
+        outNote = "Live save changed externally during interrupted swap — quarantined & blocked";
+        return RecoverOutcome::BlockedNeedsIntervention;
+    }
+
+    auto verifyOutgoingSnapshotIntact = [&]() -> bool {
+        if (swap_detail::DirExists(fromDir)) {
+            std::vector<SaveFileEntry> snap;
+            if (CollectSdSaveTree(fromDir, "", snap) && ComputeSaveFingerprint(snap) == j.outgoingSha256) {
+                return true;
+            }
+        }
+        if (swap_detail::DirExists(fromBak)) {
+            std::vector<SaveFileEntry> bakSnap;
+            if (CollectSdSaveTree(fromBak, "", bakSnap) && ComputeSaveFingerprint(bakSnap) == j.outgoingSha256) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const bool phaseCanCommitForward =
+        bothEqual ? (j.phase == "COMMITTED_B" || j.phase == "FINALIZING")
+                  : (j.phase == "COMMITTING_B" || j.phase == "COMMITTED_B" || j.phase == "FINALIZING");
+
+    const bool phaseCanRollback =
+        bothEqual ? (j.phase == "PREPARING" || j.phase == "STAGED_A" || j.phase == "COMMITTING_B")
+                  : (j.phase == "PREPARING" || j.phase == "STAGED_A" || j.phase == "COMMITTING_B");
+
+    if (matchesB && phaseCanCommitForward && !bothEqual) {
+        // Forward finalization (B != A and live holds B cleanly after Step 4 commit)
+        if (!verifyOutgoingSnapshotIntact()) {
+            outNote = "Outgoing snapshot A missing/corrupt during forward recovery — blocked";
+            return RecoverOutcome::BlockedNeedsIntervention;
+        }
         std::string secErr;
-        host.DeleteSdSecureValue(j.titleId, secErr);
+        if (!host.DeleteSdSecureValue(j.titleId, secErr)) {
+            outNote = "Secure value delete failed during recovery — retrying later";
+            return RecoverOutcome::BlockedNeedsIntervention;
+        }
         bool found = false;
         for (auto& r : owners) {
             if (r.titleIdHex == j.titleIdHex) {
@@ -593,35 +1211,115 @@ inline bool RecoverInterruptedSwap(const std::string& sdRoot, ISaveSwapHost& hos
             }
         }
         if (!found) owners.push_back({j.titleIdHex, j.toUid, j.incomingSha256});
-        SaveActiveSaveOwners(ownersPath, owners);
-        swap_detail::RemoveDirRecursive(fromBak);
-        swap_detail::RemoveDirRecursive(fromIncoming);
-        std::remove(jPath.c_str());
-        outNote = "Recovered and finalized save swap to " + j.toUid;
-        return true;
-    }
-
-    // Otherwise live still holds outgoing (or pre-commit rollback): restore from .bak or commit outgoing safely.
-    if (swap_detail::DirExists(fromBak) && !swap_detail::DirExists(fromDir)) {
-        std::rename(fromBak.c_str(), fromDir.c_str());
-    }
-    if (!j.outgoingSha256.empty() && liveSha != j.outgoingSha256 && swap_detail::DirExists(fromDir)) {
-        std::vector<SaveFileEntry> snap;
-        if (CollectSdSaveTree(fromDir, "", snap) && ComputeSaveFingerprint(snap) == j.outgoingSha256) {
-            bool dup = false;
-            if (host.CheckTitleEligibleAndDuplicateData(j.titleId, j.mediaType, dup, err) && dup) {
-                if (host.WriteAndCommitLiveSaveFiles(j.titleId, j.mediaType, snap, err)) {
-                    std::string secErr;
-                    host.DeleteSdSecureValue(j.titleId, secErr);
-                }
+        if (!SaveActiveSaveOwners(ownersPath, owners)) {
+            outNote = "Failed persisting active_save_owner.json during recovery";
+            return RecoverOutcome::BlockedNeedsIntervention;
+        }
+        auto verifiedOwners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
+        bool verified = false;
+        for (const auto& r : verifiedOwners) {
+            if (r.titleIdHex == j.titleIdHex && r.ownerUid == j.toUid && r.sha256Hex == j.incomingSha256) {
+                verified = true;
+                break;
             }
         }
+        if (!verified) {
+            outNote = "Owner record readback failed during recovery";
+            return RecoverOutcome::BlockedNeedsIntervention;
+        }
+        if (swap_detail::DirExists(fromBak)) {
+            // Ensure fromDir is valid before retiring fromBak
+            std::vector<SaveFileEntry> outCheck;
+            if (!CollectSdSaveTree(fromDir, "", outCheck) || ComputeSaveFingerprint(outCheck) != j.outgoingSha256) {
+                outNote = "Refused retiring .bak before outgoing snapshot verified";
+                return RecoverOutcome::BlockedNeedsIntervention;
+            }
+            swap_detail::RemoveDirRecursive(fromBak);
+            std::remove(fromBakMeta.c_str());
+        }
+        swap_detail::RemoveDirRecursive(fromIncoming);
+        std::remove(fromIncomingMeta.c_str());
+        std::remove(jPath.c_str());
+        outNote = "Recovered and finalized save swap to " + j.toUid;
+        return RecoverOutcome::FinalizedForward;
     }
-    swap_detail::RemoveDirRecursive(fromBak);
-    swap_detail::RemoveDirRecursive(fromIncoming);
-    std::remove(jPath.c_str());
-    outNote = "Rolled back interrupted swap safely to " + j.fromUid;
-    return true;
+
+    if (matchesB && bothEqual && phaseCanCommitForward) {
+        // Equal-hash A==B committed forward only with explicit COMMITTED_B / FINALIZING phase evidence
+        if (!verifyOutgoingSnapshotIntact()) {
+            outNote = "Outgoing snapshot A missing/corrupt during equal-hash recovery — blocked";
+            return RecoverOutcome::BlockedNeedsIntervention;
+        }
+        std::string secErr;
+        if (!host.DeleteSdSecureValue(j.titleId, secErr)) {
+            outNote = "Secure value delete failed during equal-hash recovery";
+            return RecoverOutcome::BlockedNeedsIntervention;
+        }
+        bool found = false;
+        for (auto& r : owners) {
+            if (r.titleIdHex == j.titleIdHex) {
+                r.ownerUid = j.toUid;
+                r.sha256Hex = j.incomingSha256;
+                found = true;
+                break;
+            }
+        }
+        if (!found) owners.push_back({j.titleIdHex, j.toUid, j.incomingSha256});
+        if (!SaveActiveSaveOwners(ownersPath, owners)) {
+            outNote = "Failed persisting active_save_owner.json during recovery";
+            return RecoverOutcome::BlockedNeedsIntervention;
+        }
+        swap_detail::RemoveDirRecursive(fromBak);
+        std::remove(fromBakMeta.c_str());
+        swap_detail::RemoveDirRecursive(fromIncoming);
+        std::remove(fromIncomingMeta.c_str());
+        std::remove(jPath.c_str());
+        outNote = "Recovered and finalized save swap to " + j.toUid;
+        return RecoverOutcome::FinalizedForward;
+    }
+
+    if (matchesA && phaseCanRollback) {
+        // Safe rollback while live still holds outgoing A
+        if (!swap_detail::DirExists(fromDir) && swap_detail::DirExists(fromBak)) {
+            std::vector<SaveFileEntry> bakSnap;
+            if (!CollectSdSaveTree(fromBak, "", bakSnap) || ComputeSaveFingerprint(bakSnap) != j.outgoingSha256) {
+                outNote = "Backup snapshot validation failed during rollback — blocked";
+                return RecoverOutcome::BlockedNeedsIntervention;
+            }
+            if (std::rename(fromBak.c_str(), fromDir.c_str()) != 0) {
+                outNote = "Failed restoring .bak snapshot during rollback — blocked";
+                return RecoverOutcome::BlockedNeedsIntervention;
+            }
+            if (aura_fs_file_exists(fromBakMeta.c_str())) {
+                std::rename(fromBakMeta.c_str(), fromMeta.c_str());
+            }
+        }
+        if (swap_detail::DirExists(fromIncoming)) {
+            swap_detail::RemoveDirRecursive(fromIncoming);
+            std::remove(fromIncomingMeta.c_str());
+        }
+        if (swap_detail::DirExists(fromBak)) {
+            std::vector<SaveFileEntry> curSnap;
+            if (!CollectSdSaveTree(fromDir, "", curSnap) || ComputeSaveFingerprint(curSnap) != j.outgoingSha256) {
+                outNote = "Refusing rollback cleanup until active snapshot validates";
+                return RecoverOutcome::BlockedNeedsIntervention;
+            }
+            swap_detail::RemoveDirRecursive(fromBak);
+            std::remove(fromBakMeta.c_str());
+        }
+        std::remove(jPath.c_str());
+        outNote = "Rolled back interrupted swap safely to " + j.fromUid;
+        return RecoverOutcome::RolledBack;
+    }
+
+    // Contradictory phase + hash (e.g., live == A during COMMITTED_B, or live == B during PREPARING when A != B)
+    outNote = "Contradictory swap journal state (" + j.phase + ") — blocked cleanly";
+    return RecoverOutcome::BlockedNeedsIntervention;
+}
+
+/// @brief Boolean wrapper preserving boot API: returns false when intervention is required (blocked).
+inline bool RecoverInterruptedSwap(const std::string& sdRoot, ISaveSwapHost& host, std::string& outNote) {
+    return RecoverInterruptedSwapEx(sdRoot, host, outNote) != RecoverOutcome::BlockedNeedsIntervention;
 }
 
 /// @brief Executes the mandatory 6-step crash-safe Checkpoint-grade 3DS User SaveData swap.
@@ -647,10 +1345,6 @@ inline SwapResult Swap3dsSaveProfile(
         res.error = "Only installed SD digital 3DS titles support save profile swapping";
         return res;
     }
-    if (res.outgoingUid == res.incomingUid) {
-        res.outcome = SwapOutcome::NoOpSameProfile;
-        return res;
-    }
 
     bool duplicateData = false;
     if (!host.CheckTitleEligibleAndDuplicateData(titleId, mediaType, duplicateData, res.error)) {
@@ -663,10 +1357,45 @@ inline SwapResult Swap3dsSaveProfile(
         return res;
     }
 
+    // P0-03: Run recovery FIRST before trusting caller owner UID or same-profile shortcut!
     std::string recoverNote;
-    RecoverInterruptedSwap(sdRoot, host, recoverNote);
+    if (RecoverInterruptedSwapEx(sdRoot, host, recoverNote, quarantineStamp) == RecoverOutcome::BlockedNeedsIntervention) {
+        res.outcome = SwapOutcome::BlockedByRecovery;
+        res.error = recoverNote.empty() ? "Swap blocked by unresolved recovery" : recoverNote;
+        return res;
+    }
 
-    // Step 1: Fingerprint Live Save & Quarantine Mismatch
+    const std::string ownersPath = ActiveSaveOwnersFile(sdRoot);
+    if (aura_recover_atomic_file_validated(ownersPath.c_str(), aura_validate_json_object_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        res.outcome = SwapOutcome::BlockedByRecovery;
+        res.error = "active_save_owner.json is corrupt";
+        return res;
+    }
+    auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
+
+    for (const auto& rec : owners) {
+        if (rec.titleIdHex == res.titleIdHex) {
+            if (rec.ownerUid == res.incomingUid) {
+                res.outgoingUid = rec.ownerUid;
+                res.outcome = SwapOutcome::NoOpSameProfile;
+                return res;
+            }
+            if (rec.ownerUid != res.outgoingUid) {
+                res.outcome = SwapOutcome::StaleOwnerNeedsRetry;
+                res.error = "Stale active owner argument (live owner is now " + rec.ownerUid + ")";
+                return res;
+            }
+            break;
+        }
+    }
+
+    if (res.outgoingUid == res.incomingUid) {
+        res.outcome = SwapOutcome::NoOpSameProfile;
+        return res;
+    }
+
+    // Step 1: Export & fingerprint Live Save + Quarantine External Mismatch
     std::vector<SaveFileEntry> liveFiles;
     if (!host.ExportLiveSaveFiles(titleId, mediaType, liveFiles, res.error)) {
         res.outcome = SwapOutcome::IneligibleTitle;
@@ -674,12 +1403,10 @@ inline SwapResult Swap3dsSaveProfile(
     }
     res.liveSha256Before = ComputeSaveFingerprint(liveFiles);
 
-    const std::string ownersPath = ActiveSaveOwnersFile(sdRoot);
-    auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
     for (const auto& rec : owners) {
         if (rec.titleIdHex == res.titleIdHex && rec.sha256Hex != res.liveSha256Before) {
             std::string qDir = sdRoot + ProfilePaths::QuarantineDir() + "/" + res.titleIdHex + "_" + quarantineStamp;
-            if (!WriteSdSaveTree(qDir, liveFiles)) {
+            if (!AtomicQuarantineSaveTree(qDir, liveFiles)) {
                 res.outcome = SwapOutcome::StepFailed;
                 res.error = "Failed quarantining modified HOME Menu save";
                 return res;
@@ -696,58 +1423,22 @@ inline SwapResult Swap3dsSaveProfile(
         return res;
     }
 
-    // Step 2: Verified Snapshot (.incoming) -> outgoing dir with .bak retention
-    const std::string outDir = Profile3dsTitleSaveDir(sdRoot, res.outgoingUid, res.titleIdHex);
-    const std::string inTmpDir = outDir + ".incoming";
-    const std::string outBakDir = outDir + ".bak";
-    swap_detail::RemoveDirRecursive(inTmpDir);
-    if (!WriteSdSaveTree(inTmpDir, liveFiles)) {
-        swap_detail::RemoveDirRecursive(inTmpDir);
-        res.outcome = SwapOutcome::StepFailed;
-        res.error = "Failed writing verified .incoming snapshot";
-        return res;
-    }
-    std::vector<SaveFileEntry> verifiedSnap;
-    CollectSdSaveTree(inTmpDir, "", verifiedSnap);
-    if (verifiedSnap.size() != liveFiles.size() || ComputeSaveFingerprint(verifiedSnap) != res.liveSha256Before) {
-        swap_detail::RemoveDirRecursive(inTmpDir);
-        res.outcome = SwapOutcome::StepFailed;
-        res.error = "Snapshot readback verification mismatch";
-        return res;
-    }
-
-    swap_detail::RemoveDirRecursive(outBakDir);
-    if (swap_detail::DirExists(outDir)) {
-        if (std::rename(outDir.c_str(), outBakDir.c_str()) != 0) {
-            swap_detail::RemoveDirRecursive(inTmpDir);
-            res.outcome = SwapOutcome::StepFailed;
-            res.error = "Failed creating outgoing save .bak";
-            return res;
-        }
-    }
-    if (std::rename(inTmpDir.c_str(), outDir.c_str()) != 0) {
-        if (swap_detail::DirExists(outBakDir)) std::rename(outBakDir.c_str(), outDir.c_str());
-        res.outcome = SwapOutcome::StepFailed;
-        res.error = "Failed committing .incoming to outgoing profile";
-        return res;
-    }
-    if (testFailAtStep == 2) {
-        res.outcome = SwapOutcome::StepFailed;
-        res.error = "Simulated crash at Step 2";
-        return res;
-    }
-
-    // Load incoming profile's saved tree (empty vector = fresh save slot for this secondary profile).
-    const std::string targetDir = Profile3dsTitleSaveDir(sdRoot, res.incomingUid, res.titleIdHex);
+    // P0-01: Strictly load and validate incoming B BEFORE any rotation, journal commit, or live clear!
     std::vector<SaveFileEntry> incomingFiles;
-    if (swap_detail::DirExists(targetDir)) {
-        CollectSdSaveTree(targetDir, "", incomingFiles);
+    std::string incomingLoadErr;
+    ProfileSnapshotState inState = LoadProfileSnapshotStrict(
+        sdRoot, res.incomingUid, res.titleIdHex, incomingFiles, res.incomingSha256After, incomingLoadErr);
+    if (inState == ProfileSnapshotState::UnreadableOrCorrupt) {
+        res.outcome = SwapOutcome::CorruptIncomingSnapshot;
+        res.error = incomingLoadErr.empty() ? "Incoming save snapshot is incomplete or unreadable" : incomingLoadErr;
+        return res;
     }
-    res.incomingSha256After = ComputeSaveFingerprint(incomingFiles);
 
-    // Step 3: Write .swap_journal.json
+    const std::string jPath = SwapJournalFile(sdRoot);
     SwapJournalRecord journal;
+    journal.schemaVersion = 2;
     journal.state = "RESTORING";
+    journal.phase = "PREPARING";
     journal.titleIdHex = res.titleIdHex;
     journal.titleId = titleId;
     journal.mediaType = mediaType;
@@ -756,10 +1447,39 @@ inline SwapResult Swap3dsSaveProfile(
     journal.outgoingSha256 = res.liveSha256Before;
     journal.incomingSha256 = res.incomingSha256After;
     journal.fileCount = static_cast<uint32_t>(incomingFiles.size());
-    const std::string jPath = SwapJournalFile(sdRoot);
     if (!WriteSwapJournal(jPath, journal)) {
         res.outcome = SwapOutcome::StepFailed;
-        res.error = "Failed writing .swap_journal.json";
+        res.error = "Failed writing initial PREPARING journal";
+        return res;
+    }
+
+    // Step 2: Verified Snapshot (.incoming) -> outgoing dir with .bak retention + .meta.json sidecar
+    const std::string outDir = Profile3dsTitleSaveDir(sdRoot, res.outgoingUid, res.titleIdHex);
+    const std::string outMeta = Profile3dsTitleMetaFile(sdRoot, res.outgoingUid, res.titleIdHex);
+    const std::string outBakDir = outDir + ".bak";
+    const std::string outBakMeta = outBakDir + ".meta.json";
+
+    if (!WriteSnapshotWithManifestAtomic(outDir, outMeta, res.titleIdHex, liveFiles, res.liveSha256Before, res.error)) {
+        return res;
+    }
+
+    journal.phase = "STAGED_A";
+    if (!WriteSwapJournal(jPath, journal)) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Failed updating STAGED_A journal";
+        return res;
+    }
+    if (testFailAtStep == 2) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Simulated crash at Step 2";
+        return res;
+    }
+
+    // Step 3: Persist COMMITTING_B phase before mutating live archive
+    journal.phase = "COMMITTING_B";
+    if (!WriteSwapJournal(jPath, journal)) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Failed writing COMMITTING_B swap journal";
         return res;
     }
     if (testFailAtStep == 3) {
@@ -768,7 +1488,7 @@ inline SwapResult Swap3dsSaveProfile(
         return res;
     }
 
-    // Step 4: Atomic Restore & Single Commit
+    // Step 4: Atomic Restore, Single Commit & Re-Export Live Verification
     bool dupStill = false;
     if (!host.CheckTitleEligibleAndDuplicateData(titleId, mediaType, dupStill, res.error) || !dupStill) {
         res.outcome = SwapOutcome::DuplicateDataUnsupported;
@@ -776,6 +1496,21 @@ inline SwapResult Swap3dsSaveProfile(
     }
     if (!host.WriteAndCommitLiveSaveFiles(titleId, mediaType, incomingFiles, res.error)) {
         res.outcome = SwapOutcome::StepFailed;
+        return res;
+    }
+    std::vector<SaveFileEntry> reexportedLive;
+    std::string verifyErr;
+    if (!host.ExportLiveSaveFiles(titleId, mediaType, reexportedLive, verifyErr) ||
+        ComputeSaveFingerprint(reexportedLive) != res.incomingSha256After) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Live archive readback verification failed after commit";
+        return res;
+    }
+
+    journal.phase = "COMMITTED_B";
+    if (!WriteSwapJournal(jPath, journal)) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Failed updating COMMITTED_B swap journal";
         return res;
     }
     if (testFailAtStep == 4) {
@@ -789,13 +1524,19 @@ inline SwapResult Swap3dsSaveProfile(
         res.outcome = SwapOutcome::StepFailed;
         return res;
     }
+    journal.phase = "FINALIZING";
+    if (!WriteSwapJournal(jPath, journal)) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Failed updating FINALIZING swap journal";
+        return res;
+    }
     if (testFailAtStep == 5) {
         res.outcome = SwapOutcome::StepFailed;
-        res.error = "Simulated crash at Step 5 (after secure-value delete, before journal cleanup)";
+        res.error = "Simulated crash at Step 5 (after secure-value delete, before owner finalize)";
         return res;
     }
 
-    // Step 6: Finalize owner record & delete .bak + .swap_journal.json
+    // Step 6: Finalize owner record (with reopen verification) & delete .bak + .swap_journal.json
     bool updated = false;
     for (auto& rec : owners) {
         if (rec.titleIdHex == res.titleIdHex) {
@@ -813,6 +1554,20 @@ inline SwapResult Swap3dsSaveProfile(
         res.error = "Failed updating active_save_owner.json";
         return res;
     }
+    auto checkOwners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
+    bool verifiedOwner = false;
+    for (const auto& rec : checkOwners) {
+        if (rec.titleIdHex == res.titleIdHex && rec.ownerUid == res.incomingUid &&
+            rec.sha256Hex == res.incomingSha256After) {
+            verifiedOwner = true;
+            break;
+        }
+    }
+    if (!verifiedOwner) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Failed verifying active_save_owner.json readback";
+        return res;
+    }
     if (testFailAtStep == 6) {
         res.outcome = SwapOutcome::StepFailed;
         res.error = "Simulated crash at Step 6 (before .bak/.journal removal)";
@@ -820,6 +1575,7 @@ inline SwapResult Swap3dsSaveProfile(
     }
 
     swap_detail::RemoveDirRecursive(outBakDir);
+    std::remove(outBakMeta.c_str());
     std::remove(jPath.c_str());
     res.outcome = SwapOutcome::Swapped;
     return res;
@@ -838,7 +1594,11 @@ inline bool ResolveQuarantinedSave(
         return false;
     }
     std::vector<SaveFileEntry> qFiles;
-    CollectSdSaveTree(quarantineDir, "", qFiles);
+    std::string collectErr;
+    if (!CollectSdSaveTree(quarantineDir, "", qFiles, &collectErr)) {
+        outError = collectErr.empty() ? "Failed reading quarantine folder" : collectErr;
+        return false;
+    }
     if (qFiles.empty()) {
         outError = "Quarantine folder contains no save files";
         return false;
@@ -846,13 +1606,18 @@ inline bool ResolveQuarantinedSave(
     const std::string uid8 = SanitizeProfileUid8(assignedUidRaw);
     const std::string tidHex = FormatTitleId16Hex(titleId);
     const std::string destDir = Profile3dsTitleSaveDir(sdRoot, uid8, tidHex);
+    const std::string destMeta = Profile3dsTitleMetaFile(sdRoot, uid8, tidHex);
     const std::string sha = ComputeSaveFingerprint(qFiles);
-    if (!WriteSdSaveTree(destDir, qFiles)) {
-        outError = "Failed copying quarantined save to profile";
+    if (!WriteSnapshotWithManifestAtomic(destDir, destMeta, tidHex, qFiles, sha, outError)) {
         return false;
     }
 
     const std::string ownersPath = ActiveSaveOwnersFile(sdRoot);
+    if (aura_recover_atomic_file_validated(ownersPath.c_str(), aura_validate_json_object_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        outError = "active_save_owner.json is corrupt";
+        return false;
+    }
     auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
     bool found = false;
     for (auto& r : owners) {
@@ -868,6 +1633,9 @@ inline bool ResolveQuarantinedSave(
         outError = "Failed updating active_save_owner.json";
         return false;
     }
+
+    swap_detail::RemoveDirRecursive(destDir + ".bak");
+    std::remove((destDir + ".bak.meta.json").c_str());
     swap_detail::RemoveDirRecursive(quarantineDir);
     return true;
 }

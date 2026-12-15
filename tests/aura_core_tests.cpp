@@ -718,6 +718,231 @@ void TestPhase3CheckpointSwapEngineAndCrashRecovery() {
     ++gPassed;
 }
 
+void TestWave2SnapshotRecoveryAndIdentity() {
+    using namespace aura;
+    const uint64_t tid = 0x000400000011C400ULL;
+    const std::string tidHex = FormatTitleId16Hex(tid);
+
+    // P2-08: Save tree filter parity (preserves empty dirs, zero-byte, main.bak, .part, Unicode; ignores AppleDouble/.Spotlight)
+    {
+        const std::string pRoot = "/tmp/aura_p208_parity";
+        swap_detail::RemoveDirRecursive(pRoot);
+        swap_detail::EnsureDirTree(pRoot + "/emptydir");
+        swap_detail::EnsureDirTree(pRoot + "/sub");
+        swap_detail::EnsureDirTree(pRoot + "/Caf\xC3\xA9");
+        swap_detail::EnsureDirTree(pRoot + "/.Spotlight-V100");
+        CHECK(aura_atomic_write_bytes((pRoot + "/zero.bin").c_str(), "", 0));
+        const char bakBytes[] = {'B', 'A', 'K'};
+        const char partBytes[] = {'P', 'A', 'R', 'T'};
+        const char uniBytes[] = {'U', 'N', 'I'};
+        CHECK(aura_atomic_write_bytes((pRoot + "/main.bak").c_str(), bakBytes, sizeof(bakBytes)));
+        CHECK(aura_atomic_write_bytes((pRoot + "/sub/slot.part").c_str(), partBytes, sizeof(partBytes)));
+        CHECK(aura_atomic_write_bytes((pRoot + "/Caf\xC3\xA9/data.sav").c_str(), uniBytes, sizeof(uniBytes)));
+        CHECK(aura_atomic_write_bytes((pRoot + "/._main.bak").c_str(), "AD", 2));
+        CHECK(aura_atomic_write_bytes((pRoot + "/.Spotlight-V100/idx").c_str(), "SP", 2));
+        CHECK(aura_atomic_write_bytes((pRoot + "/.DS_Store").c_str(), "DS", 2));
+
+        std::vector<SaveFileEntry> collected;
+        std::string err;
+        CHECK(CollectSdSaveTree(pRoot, "", collected, &err));
+        CHECK(collected.size() == 5);
+        const std::string digest = ComputeSaveFingerprint(collected);
+        CHECK(digest.size() == 64);
+
+        // Print-independent golden self-check via explicit vector order permutation
+        std::vector<SaveFileEntry> permuted = {
+            {"/sub/slot.part", {'P', 'A', 'R', 'T'}, false},
+            {"/emptydir", {}, true},
+            {"/main.bak", {'B', 'A', 'K'}, false},
+            {"/Caf\xC3\xA9/data.sav", {'U', 'N', 'I'}, false},
+            {"/zero.bin", {}, false},
+        };
+        CHECK(ComputeSaveFingerprint(permuted) == digest);
+        std::printf("  [GOLDEN P2-08 SHA256] %s\n", digest.c_str());
+        swap_detail::RemoveDirRecursive(pRoot);
+    }
+
+    // P0-01: Corrupt/unreadable/denied incoming snapshot aborts cleanly with ZERO live mutations
+    {
+        const std::string r1 = "/tmp/aura_p001_test";
+        swap_detail::RemoveDirRecursive(r1);
+        MockSaveSwapHost h1;
+        h1.liveFiles = {{"/main.dat", {'A', 'A', 'A'}}};
+        const std::string aSha = ComputeSaveFingerprint(h1.liveFiles);
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(r1), {{tidHex, "owner001", aSha}}));
+
+        // Inject alice002 snapshot with nested subdir + unreadable file (chmod 0000) & denied dir (chmod 0000)
+        const std::string aliceDir = Profile3dsTitleSaveDir(r1, "alice002", tidHex);
+        swap_detail::EnsureDirTree(aliceDir + "/nested");
+        CHECK(aura_atomic_write_bytes((aliceDir + "/first.bin").c_str(), "1234", 4));
+        CHECK(aura_atomic_write_bytes((aliceDir + "/nested/secret.bin").c_str(), "5678", 4));
+        ::chmod((aliceDir + "/nested/secret.bin").c_str(), 0000);
+        auto resFileErr = Swap3dsSaveProfile(r1, h1, tid, 1, "owner001", "alice002");
+        ::chmod((aliceDir + "/nested/secret.bin").c_str(), 0644);
+        CHECK(resFileErr.outcome == SwapOutcome::CorruptIncomingSnapshot);
+        CHECK(h1.commitCalls == 0);
+        CHECK(h1.secureDeleteCalls == 0);
+        CHECK(!aura_fs_file_exists(SwapJournalFile(r1).c_str()));
+
+        // Deny directory access (chmod 0000)
+        ::chmod((aliceDir + "/nested").c_str(), 0000);
+        auto resDirErr = Swap3dsSaveProfile(r1, h1, tid, 1, "owner001", "alice002");
+        ::chmod((aliceDir + "/nested").c_str(), 0755);
+        CHECK(resDirErr.outcome == SwapOutcome::CorruptIncomingSnapshot);
+        CHECK(h1.commitCalls == 0);
+        CHECK(h1.secureDeleteCalls == 0);
+
+        // Manifest count/digest mismatch (truncated nested file)
+        std::string writeErr;
+        std::vector<SaveFileEntry> validAlice = {{"/first.bin", {'1', '2', '3', '4'}}, {"/nested/secret.bin", {'5', '6', '7', '8'}}};
+        CHECK(WriteSnapshotWithManifestAtomic(aliceDir, Profile3dsTitleMetaFile(r1, "alice002", tidHex),
+                                              tidHex, validAlice, ComputeSaveFingerprint(validAlice), writeErr));
+        // Corrupt file length inside snapshot without updating manifest
+        CHECK(aura_atomic_write_bytes((aliceDir + "/first.bin").c_str(), "12", 2));
+        auto resManMismatch = Swap3dsSaveProfile(r1, h1, tid, 1, "owner001", "alice002");
+        CHECK(resManMismatch.outcome == SwapOutcome::CorruptIncomingSnapshot);
+        CHECK(h1.commitCalls == 0);
+
+        // Intentional brand-new absent profile (bob003 has no snapshot or manifest) succeeds cleanly!
+        auto resFresh = Swap3dsSaveProfile(r1, h1, tid, 1, "owner001", "bob003");
+        CHECK(resFresh.outcome == SwapOutcome::Swapped);
+        CHECK(h1.liveFiles.empty());
+        CHECK(h1.commitCalls == 1);
+        swap_detail::RemoveDirRecursive(r1);
+    }
+
+    // P0-02: Third live state C, equal A==B hashes across phases, and failed export/secure-delete/double reboot
+    {
+        const std::string r2 = "/tmp/aura_p002_test";
+        swap_detail::RemoveDirRecursive(r2);
+        MockSaveSwapHost h2;
+        h2.liveFiles = {{"/main.dat", {'A', 'A'}}};
+        const std::string shaA = ComputeSaveFingerprint(h2.liveFiles);
+        const std::vector<SaveFileEntry> snapB = {{"/main.dat", {'B', 'B'}}};
+        const std::string shaB = ComputeSaveFingerprint(snapB);
+        const std::vector<SaveFileEntry> extC = {{"/main.dat", {'C', 'C', '!'}}};
+        const std::string shaC = ComputeSaveFingerprint(extC);
+        std::string wErr;
+        CHECK(WriteSnapshotWithManifestAtomic(
+            Profile3dsTitleSaveDir(r2, "alice002", tidHex),
+            Profile3dsTitleMetaFile(r2, "alice002", tidHex), tidHex, snapB, shaB, wErr));
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(r2), {{tidHex, "owner001", shaA}}));
+
+        // Interrupt at Step 3 (COMMITTING_B) then mutate live archive externally to third state C!
+        auto rStep3 = Swap3dsSaveProfile(r2, h2, tid, 1, "owner001", "alice002", "20261215", 3);
+        CHECK(rStep3.outcome == SwapOutcome::StepFailed);
+        h2.liveFiles = extC;
+
+        std::string note;
+        // Double reboot: both runs MUST block without overwriting C or deleting owner001/journal!
+        CHECK(RecoverInterruptedSwapEx(r2, h2, note, "20261215_c") == RecoverOutcome::BlockedNeedsIntervention);
+        CHECK(RecoverInterruptedSwapEx(r2, h2, note, "20261215_c") == RecoverOutcome::BlockedNeedsIntervention);
+        CHECK(ComputeSaveFingerprint(h2.liveFiles) == shaC);
+        CHECK(aura_fs_file_exists(SwapJournalFile(r2).c_str()));
+        CHECK(swap_detail::DirExists(r2 + ProfilePaths::QuarantineDir() + "/" + tidHex + "_rec20261215_c"));
+
+        // Equal A == B hashes: COMMITTING_B rolls back; COMMITTED_B finalizes forward
+        SwapJournalRecord eqJ;
+        eqJ.schemaVersion = 2;
+        eqJ.state = "RESTORING";
+        eqJ.phase = "COMMITTING_B";
+        eqJ.titleIdHex = tidHex;
+        eqJ.titleId = tid;
+        eqJ.mediaType = 1;
+        eqJ.fromUid = "owner001";
+        eqJ.toUid = "alice002";
+        eqJ.outgoingSha256 = shaA;
+        eqJ.incomingSha256 = shaA;
+        eqJ.fileCount = 1;
+        h2.liveFiles = {{"/main.dat", {'A', 'A'}}};
+        CHECK(WriteSwapJournal(SwapJournalFile(r2), eqJ));
+        CHECK(RecoverInterruptedSwapEx(r2, h2, note) == RecoverOutcome::RolledBack);
+
+        eqJ.phase = "COMMITTED_B";
+        CHECK(WriteSwapJournal(SwapJournalFile(r2), eqJ));
+        CHECK(RecoverInterruptedSwapEx(r2, h2, note) == RecoverOutcome::FinalizedForward);
+        swap_detail::RemoveDirRecursive(r2);
+    }
+
+    // P0-03: Same-process retry after Step 4 commit with stale caller owner (A selected & B selected)
+    {
+        const std::string r3 = "/tmp/aura_p003_test";
+        swap_detail::RemoveDirRecursive(r3);
+        MockSaveSwapHost h3;
+        const std::vector<SaveFileEntry> snapA = {{"/main.dat", {'O', 'W', 'N'}}};
+        const std::string shaA = ComputeSaveFingerprint(snapA);
+        const std::vector<SaveFileEntry> snapB = {{"/main.dat", {'A', 'L', 'C'}}};
+        const std::string shaB = ComputeSaveFingerprint(snapB);
+        std::string wErr;
+        CHECK(WriteSnapshotWithManifestAtomic(
+            Profile3dsTitleSaveDir(r3, "alice002", tidHex),
+            Profile3dsTitleMetaFile(r3, "alice002", tidHex), tidHex, snapB, shaB, wErr));
+        h3.liveFiles = snapA;
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(r3), {{tidHex, "owner001", shaA}}));
+
+        // Fail at Step 4 (B committed to live archive, owner json still says owner001!)
+        auto rFail4 = Swap3dsSaveProfile(r3, h3, tid, 1, "owner001", "alice002", "20261215", 4);
+        CHECK(rFail4.outcome == SwapOutcome::StepFailed);
+        uint32_t commitsAfterCrash = h3.commitCalls;
+
+        // Same-process retry selecting B with stale fromUid = "owner001": must finalize B -> NoOpSameProfile, NEVER snapshot B over A!
+        auto rRetryB = Swap3dsSaveProfile(r3, h3, tid, 1, "owner001", "alice002");
+        CHECK(rRetryB.outcome == SwapOutcome::NoOpSameProfile);
+        CHECK(h3.commitCalls == commitsAfterCrash);
+
+        std::vector<SaveFileEntry> preservedA;
+        CHECK(CollectSdSaveTree(Profile3dsTitleSaveDir(r3, "owner001", tidHex), "", preservedA));
+        CHECK(ComputeSaveFingerprint(preservedA) == shaA);
+
+        // Repeat crash scenario and retry selecting bob003 with stale fromUid = "owner001": must reject stale owner!
+        swap_detail::RemoveDirRecursive(r3);
+        MockSaveSwapHost h3b;
+        h3b.liveFiles = snapA;
+        CHECK(WriteSnapshotWithManifestAtomic(
+            Profile3dsTitleSaveDir(r3, "alice002", tidHex),
+            Profile3dsTitleMetaFile(r3, "alice002", tidHex), tidHex, snapB, shaB, wErr));
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(r3), {{tidHex, "owner001", shaA}}));
+        CHECK(Swap3dsSaveProfile(r3, h3b, tid, 1, "owner001", "alice002", "20261215", 4).outcome == SwapOutcome::StepFailed);
+        auto rRetryBob = Swap3dsSaveProfile(r3, h3b, tid, 1, "owner001", "bob003");
+        CHECK(rRetryBob.outcome == SwapOutcome::StaleOwnerNeedsRetry);
+        preservedA.clear();
+        CHECK(CollectSdSaveTree(Profile3dsTitleSaveDir(r3, "owner001", tidHex), "", preservedA));
+        CHECK(ComputeSaveFingerprint(preservedA) == shaA);
+        swap_detail::RemoveDirRecursive(r3);
+    }
+
+    // P0-04: Malformed/traversal/invalid-media/duplicate-UID journals leave sentinel files & journal untouched
+    {
+        const std::string r4 = "/tmp/aura_p004_test";
+        swap_detail::RemoveDirRecursive(r4);
+        swap_detail::EnsureDirTree(r4 + "/_aura/profiles");
+        swap_detail::EnsureDirTree(r4 + "/_aura/p/evil");
+        CHECK(aura_atomic_write_bytes((r4 + "/_aura/p/evil/sentinel.bin").c_str(), "KEEP", 4));
+
+        MockSaveSwapHost h4;
+        const char* badJournals[] = {
+            "{\"schemaVersion\":2,\"state\":\"RESTORING\",\"phase\":\"COMMITTING_B\",\"titleIdHex\":\"../evil\",\"mediaType\":1,\"fromUid\":\"owner001\",\"toUid\":\"alice002\",\"outgoingSha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"incomingSha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"fileCount\":1}",
+            "{\"schemaVersion\":2,\"state\":\"RESTORING\",\"phase\":\"COMMITTING_B\",\"titleIdHex\":\"000400000011C400\",\"mediaType\":2,\"fromUid\":\"owner001\",\"toUid\":\"alice002\",\"outgoingSha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"incomingSha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"fileCount\":1}",
+            "{\"schemaVersion\":2,\"state\":\"RESTORING\",\"phase\":\"COMMITTING_B\",\"titleIdHex\":\"000400000011C400\",\"mediaType\":1,\"fromUid\":\"owner001\",\"toUid\":\"owner001\",\"outgoingSha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"incomingSha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"fileCount\":1}",
+            "{\"schemaVersion\":2,\"phase\":\"STAGED_A\",\"titleIdHex\":\"000400000011C400"
+        };
+        for (const char* rawJ : badJournals) {
+            FILE* jf = std::fopen(SwapJournalFile(r4).c_str(), "wb");
+            CHECK(jf != nullptr);
+            std::fwrite(rawJ, 1, std::strlen(rawJ), jf);
+            std::fclose(jf);
+            std::string note;
+            CHECK(RecoverInterruptedSwapEx(r4, h4, note) == RecoverOutcome::BlockedNeedsIntervention);
+            CHECK(aura_fs_file_exists(SwapJournalFile(r4).c_str()));
+            CHECK(aura_fs_file_exists((r4 + "/_aura/p/evil/sentinel.bin").c_str()));
+            CHECK(h4.commitCalls == 0);
+        }
+        swap_detail::RemoveDirRecursive(r4);
+    }
+
+    ++gPassed;
+}
+
 void TestP103ValidatedGenerationReplacementAndRecovery() {
     const std::string base = "/tmp/aura_p103_test.json";
     const std::string part = base + ".part";
@@ -854,6 +1079,7 @@ int main() {
     TestPhase2MultiUserProfilesContract();
     TestPhase3CheckpointSwapEngineAndCrashRecovery();
     TestP103ValidatedGenerationReplacementAndRecovery();
+    TestWave2SnapshotRecoveryAndIdentity();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
