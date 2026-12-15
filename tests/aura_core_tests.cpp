@@ -1,5 +1,8 @@
 #include "aura/aura_atomic_fs.h"
+#include "aura/aura_hotkeys.h"
+#include "aura/aura_launch_state.h"
 #include "aura/aura_resolve_save.h"
+#include "aura/pico_loader_header.h"
 #include "aura/backdrop_fx.hpp"
 #include "aura/color.hpp"
 #include "aura/gift_unwrap.hpp"
@@ -445,6 +448,63 @@ void TestPhase0AtomicFsAndSaveResolver() {
     ++gPassed;
 }
 
+void TestPhase1LoaderContractLaunchStateAndHotkeys() {
+    using namespace aura;
+
+    // 1. pload_header7_t v4 & PLE1 entryPoint safety guard
+    pload_header7_t hdr{};
+    hdr.apiVersion = 3;
+    hdr.entryPoint = static_cast<pload_ptr32_t>(0x06000400u);  // UNSAFE: sits inside enhanced block!
+    hdr.enhanced.magic = PLOAD_ENHANCED_MAGIC;
+    hdr.enhanced.flags = 0;
+    hdr.enhanced.exitComboKeys = 0;
+    CHECK(!pload_has_safe_enhanced_block(&hdr));
+    CHECK(!pload_apply_extended_header(&hdr, 2, true, PLOAD_ENHANCED_FLAG_QUICK_RETURN, AURA_DEFAULT_QUICK_RETURN));
+    CHECK(hdr.v4.gameLanguage == 0);  // apiVersion < 4 must NOT write v4
+    CHECK(hdr.enhanced.flags == 0);   // unsafe entryPoint must NOT write PLE1
+
+    hdr.apiVersion = 4;
+    hdr.entryPoint = static_cast<pload_ptr32_t>(0x06000490u);  // SAFE: strictly past 0x48C
+    CHECK(pload_has_safe_enhanced_block(&hdr));
+    CHECK(pload_apply_extended_header(&hdr, 2, true, PLOAD_ENHANCED_FLAG_QUICK_RETURN, AURA_DEFAULT_QUICK_RETURN));
+    CHECK(hdr.v4.gameLanguage == 2);
+    CHECK(hdr.enhanced.flags == PLOAD_ENHANCED_FLAG_QUICK_RETURN);
+    CHECK(hdr.enhanced.exitComboKeys == AURA_DEFAULT_QUICK_RETURN);
+
+    // 2. launch.json atomic round-trip & playframes= parser
+    AuraLaunchState lst{};
+    std::snprintf(lst.uid8, sizeof(lst.uid8), "alice002");
+    std::snprintf(lst.romPath, sizeof(lst.romPath), "/roms/nds/Mario Kart DS.nds");
+    std::snprintf(lst.gameCode, sizeof(lst.gameCode), "AMCE");
+    std::snprintf(lst.savePath, sizeof(lst.savePath), "/_aura/p/alice002/nds/AMCE_4f.sav");
+    std::snprintf(lst.loaderId, sizeof(lst.loaderId), "rasalopa");
+    lst.launchedAtUtc = 1797336254ULL;
+    const std::string lpath = "/tmp/aura_launch_state_test.json";
+    std::remove(lpath.c_str());
+    CHECK(aura_save_launch_state_atomic(lpath.c_str(), &lst));
+
+    AuraLaunchState consumed{};
+    CHECK(aura_load_and_consume_launch_state(lpath.c_str(), &consumed));
+    CHECK(consumed.valid && std::string(consumed.uid8) == "alice002");
+    CHECK(std::string(consumed.romPath) == "/roms/nds/Mario Kart DS.nds");
+    CHECK(consumed.launchedAtUtc == 1797336254ULL);
+    CHECK(!aura_fs_file_exists(lpath.c_str()));  // Consumed cleanly
+
+    const char* argvSim[3] = {"sd:/_picoboot.nds", "--extra", "playframes=36000"};
+    uint32_t frames = 0;
+    CHECK(aura_parse_playframes_arg(3, argvSim, &frames));
+    CHECK(frames == 36000u);
+
+    // 3. Centralized hotkey validation rejects collisions & single buttons
+    char err[128]{};
+    CHECK(aura_validate_hotkey_set(AURA_DEFAULT_QUICK_RETURN, AURA_KEY_L | AURA_KEY_R | AURA_KEY_X, AURA_KEY_SLIPPERSTREE_RTS_A, err, sizeof(err)));
+    CHECK(!aura_validate_hotkey_set(AURA_KEY_A, 0, 0, err, sizeof(err)));
+    CHECK(!aura_validate_hotkey_set(AURA_KEY_SDK_SOFT_RESET, 0, 0, err, sizeof(err)));
+    CHECK(!aura_validate_hotkey_set(AURA_KEY_SLIPPERSTREE_RTS_A, 0, 0, err, sizeof(err)));
+    CHECK(!aura_validate_hotkey_set(AURA_DEFAULT_QUICK_RETURN, AURA_DEFAULT_QUICK_RETURN, 0, err, sizeof(err)));
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +517,7 @@ int main() {
     TestSharedSchemasAndGoldenFixtures();
     TestBackdropFxParsingClampingAndFallbacks();
     TestPhase0AtomicFsAndSaveResolver();
+    TestPhase1LoaderContractLaunchStateAndHotkeys();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
