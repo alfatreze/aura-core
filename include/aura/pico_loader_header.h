@@ -130,6 +130,19 @@ static inline bool pload_validate_images(
         if (outErr && outErrLen > 0) snprintf(outErr, outErrLen, "Invalid picoLoader9.bin size");
         return false;
     }
+    const uint8_t* raw9 = (const uint8_t*)loader9;
+    bool hasNonZero9 = false;
+    size_t probeLen9 = (size9 < 256u) ? size9 : 256u;
+    for (size_t i = 0; i < probeLen9; ++i) {
+        if (raw9[i] != 0u) {
+            hasNonZero9 = true;
+            break;
+        }
+    }
+    if (!hasNonZero9) {
+        if (outErr && outErrLen > 0) snprintf(outErr, outErrLen, "Blank picoLoader9.bin payload");
+        return false;
+    }
     if (!loader7 || size7 < offsetof(pload_header7_t, v2) || size7 > PLOAD_MAX_ARM7_SIZE) {
         if (outErr && outErrLen > 0) snprintf(outErr, outErrLen, "Invalid picoLoader7.bin size");
         return false;
@@ -149,13 +162,13 @@ static inline bool pload_validate_images(
         return false;
     }
 
-    if ((entryPoint & 1u) != 0u) {
-        if (outErr && outErrLen > 0) snprintf(outErr, outErrLen, "Unaligned picoLoader7 entryPoint");
+    if ((entryPoint & 3u) != 0u) {
+        if (outErr && outErrLen > 0) snprintf(outErr, outErrLen, "Unaligned picoLoader7 ARM entryPoint");
         return false;
     }
 
     uint32_t minEp = PLOAD_ARM7_VRAM_BASE + (uint32_t)minHdr;
-    uint32_t maxEp = PLOAD_ARM7_VRAM_BASE + (uint32_t)size7 - 2u;
+    uint32_t maxEp = PLOAD_ARM7_VRAM_BASE + (uint32_t)size7 - 4u;
     if (entryPoint < minEp || entryPoint > maxEp) {
         if (outErr && outErrLen > 0) snprintf(outErr, outErrLen, "picoLoader7 entryPoint outside mapped binary");
         return false;
@@ -164,7 +177,11 @@ static inline bool pload_validate_images(
     if (size7 >= sizeof(pload_header7_t) && apiVer >= 4u) {
         uint32_t pleMagic = pload_read_le32(raw7 + offsetof(pload_header7_t, enhanced));
         uint32_t pleMinEp = PLOAD_ARM7_VRAM_BASE + (uint32_t)sizeof(pload_header7_t);
-        if (pleMagic == PLOAD_ENHANCED_MAGIC && entryPoint >= pleMinEp) {
+        if (pleMagic == PLOAD_ENHANCED_MAGIC) {
+            if (entryPoint < pleMinEp) {
+                if (outErr && outErrLen > 0) snprintf(outErr, outErrLen, "picoLoader7 entryPoint overlaps PLE1 block");
+                return false;
+            }
             if (outHasSafePle1) *outHasSafePle1 = true;
         }
     }

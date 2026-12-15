@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -77,39 +78,126 @@ inline size_t SkipWs(std::string_view s, size_t pos) {
     return pos;
 }
 
+inline bool ParseHex4(std::string_view s, size_t& pos, uint32_t& out) {
+    if (pos + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        char ch = s[pos++];
+        v <<= 4;
+        if (ch >= '0' && ch <= '9') v |= static_cast<uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') v |= static_cast<uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') v |= static_cast<uint32_t>(ch - 'A' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
+inline void AppendUtf8Codepoint(uint32_t cp, std::string& out) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
 inline bool ParseJsonString(std::string_view s, size_t& pos, std::string& out) {
     pos = SkipWs(s, pos);
     if (pos >= s.size() || s[pos] != '"') return false;
     ++pos;
     out.clear();
     while (pos < s.size() && s[pos] != '"') {
-        char c = s[pos++];
-        if (c == '\\' && pos < s.size()) {
+        unsigned char rawCh = static_cast<unsigned char>(s[pos++]);
+        if (rawCh < 0x20u) return false;
+        if (rawCh == '\\') {
+            if (pos >= s.size()) return false;
             char esc = s[pos++];
             switch (esc) {
-                case 'n': c = '\n'; break;
-                case 'r': c = '\r'; break;
-                case 't': c = '\t'; break;
-                default: c = esc; break;
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t u1 = 0;
+                    if (!ParseHex4(s, pos, u1)) return false;
+                    if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                        if (pos + 6 > s.size() || s[pos] != '\\' || s[pos + 1] != 'u') return false;
+                        pos += 2;
+                        uint32_t u2 = 0;
+                        if (!ParseHex4(s, pos, u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return false;
+                        uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                        AppendUtf8Codepoint(cp, out);
+                    } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                        return false;
+                    } else {
+                        AppendUtf8Codepoint(u1, out);
+                    }
+                    break;
+                }
+                default: return false;
             }
+        } else {
+            out.push_back(static_cast<char>(rawCh));
         }
-        out.push_back(c);
     }
     if (pos >= s.size() || s[pos] != '"') return false;
     ++pos;
     return true;
 }
 
-inline bool ParseJsonInt(std::string_view s, size_t& pos, int& out) {
+inline bool ParseJsonInt64(std::string_view s, size_t& pos, int64_t& out) {
     pos = SkipWs(s, pos);
     if (pos >= s.size()) return false;
     size_t start = pos;
-    if (s[pos] == '-') ++pos;
-    while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+    bool neg = false;
+    if (s[pos] == '-') {
+        neg = true;
         ++pos;
     }
-    if (pos == start || (pos == start + 1 && s[start] == '-')) return false;
-    out = std::atoi(std::string(s.substr(start, pos - start)).c_str());
+    size_t digitsStart = pos;
+    uint64_t acc = 0;
+    const uint64_t limit = neg
+        ? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
+        : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+        uint64_t d = static_cast<uint64_t>(s[pos] - '0');
+        if (acc > (limit - d) / 10ULL) return false;
+        acc = acc * 10ULL + d;
+        ++pos;
+    }
+    if (pos == digitsStart || pos == start) return false;
+    if (neg && acc == limit) {
+        out = std::numeric_limits<int64_t>::min();
+    } else if (neg) {
+        out = -static_cast<int64_t>(acc);
+    } else {
+        out = static_cast<int64_t>(acc);
+    }
+    return true;
+}
+
+inline bool ParseJsonInt(std::string_view s, size_t& pos, int& out) {
+    int64_t v = 0;
+    if (!ParseJsonInt64(s, pos, v)) return false;
+    if (v < static_cast<int64_t>(std::numeric_limits<int>::min()) ||
+        v > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    out = static_cast<int>(v);
     return true;
 }
 

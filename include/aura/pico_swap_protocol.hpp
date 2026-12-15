@@ -72,7 +72,8 @@ inline bool IsSafePackId(std::string_view s) {
 }
 
 inline bool IsValidSwapPhase(std::string_view p) {
-    return p == "STAGING" || p == "BACKING_UP" || p == "COMMITTING" || p == "VERIFYING";
+    return p == "STAGING" || p == "BACKING_UP" || p == "COMMITTING" ||
+           p == "VERIFYING" || p == "ROLLBACK_DONE";
 }
 
 }  // namespace pico_swap_detail
@@ -87,6 +88,7 @@ inline bool ParsePicoSwapJournalV2(std::string_view json, PicoSwapJournalV2& out
     bool sawHadPrev9 = false;
     bool sawHadPrev7 = false;
     bool sawClose = false;
+    std::vector<std::string> seenKeys;
 
     while (pos < json.size()) {
         pos = detail::SkipWs(json, pos);
@@ -97,14 +99,16 @@ inline bool ParsePicoSwapJournalV2(std::string_view json, PicoSwapJournalV2& out
 
         std::string key;
         if (!detail::ParseJsonString(json, pos, key)) return false;
+        if (std::find(seenKeys.begin(), seenKeys.end(), key) != seenKeys.end()) return false;
+        seenKeys.push_back(key);
         pos = detail::SkipWs(json, pos);
         if (pos >= json.size() || json[pos] != ':') return false;
         ++pos;
         pos = detail::SkipWs(json, pos);
 
         if (key == "schemaVersion") {
-            int iv = -1;
-            if (!detail::ParseJsonInt(json, pos, iv) || iv < 0) return false;
+            int64_t iv = -1;
+            if (!detail::ParseJsonInt64(json, pos, iv) || iv < 0 || iv > 0xFFFFFFFFLL) return false;
             j.schemaVersion = static_cast<uint32_t>(iv);
         } else if (key == "hadPrev9" || key == "hadPrev7") {
             bool bv = false;
@@ -124,6 +128,7 @@ inline bool ParsePicoSwapJournalV2(std::string_view json, PicoSwapJournalV2& out
             else if (key == "prevSha7") j.prevSha7 = sv;
             else if (key == "newSha9") j.newSha9 = sv;
             else if (key == "newSha7") j.newSha7 = sv;
+            else return false;
         } else {
             return false;
         }

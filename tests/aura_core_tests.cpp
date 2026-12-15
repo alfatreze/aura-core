@@ -633,13 +633,13 @@ void TestPhase3CheckpointSwapEngineAndCrashRecovery() {
 
     // 2. Happy swap owner001 -> alice002 -> owner001
     {
-        auto r1 = Swap3dsSaveProfile(root, host, tid, 1, "owner001", "alice002");
+        auto r1 = Swap3dsSaveProfile(root, host, tid, 1, "owner001", "alice002", "20261215_000000", 0, 12ULL * 1024ULL * 1024ULL, true);
         CHECK(r1.outcome == SwapOutcome::Swapped);
         CHECK(host.liveFiles.empty());  // alice starts fresh
         CHECK(host.secureDeleteCalls == 1);
 
         // Alice launches from Aura, writes her save, returns to Aura, and switches back to owner001
-        CHECK(RecordAuraCtrLaunchSession(root, tid, "alice002"));
+        CHECK(RecordAuraCtrLaunchSession(root, tid, "alice002", r1.incomingSha256After, 1797336250ULL, true));
         host.liveFiles = {{"/main.dat", aliceBytes}};
         CHECK(ConsumeAndTrustPendingCtrLaunchSession(root, host));
         const std::string aliceSha = ComputeSaveFingerprint(host.liveFiles);
@@ -686,7 +686,11 @@ void TestPhase3CheckpointSwapEngineAndCrashRecovery() {
         const std::string cOwnerSha = ComputeSaveFingerprint(crashHost.liveFiles);
         const std::vector<SaveFileEntry> alicePreset = {{"/main.dat", aliceBytes}};
         const std::string cAliceSha = ComputeSaveFingerprint(alicePreset);
-        CHECK(WriteSdSaveTree(Profile3dsTitleSaveDir(crashRoot, "alice002", FormatTitleId16Hex(tid)), alicePreset));
+        std::string wAliceErr;
+        CHECK(WriteSnapshotWithManifestAtomic(
+            Profile3dsTitleSaveDir(crashRoot, "alice002", FormatTitleId16Hex(tid)),
+            Profile3dsTitleMetaFile(crashRoot, "alice002", FormatTitleId16Hex(tid)),
+            FormatTitleId16Hex(tid), alicePreset, cAliceSha, wAliceErr));
         CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(crashRoot), {{FormatTitleId16Hex(tid), "owner001", cOwnerSha}}));
 
         auto rCrash = Swap3dsSaveProfile(crashRoot, crashHost, tid, 1, "owner001", "alice002", "20261215", step);
@@ -806,8 +810,13 @@ void TestWave2SnapshotRecoveryAndIdentity() {
         CHECK(resManMismatch.outcome == SwapOutcome::CorruptIncomingSnapshot);
         CHECK(h1.commitCalls == 0);
 
-        // Intentional brand-new absent profile (bob003 has no snapshot or manifest) succeeds cleanly!
-        auto resFresh = Swap3dsSaveProfile(r1, h1, tid, 1, "owner001", "bob003");
+        // Absent profile WITHOUT explicit opt-in refuses creating an empty archive (`P0-01`)!
+        auto resFreshDenied = Swap3dsSaveProfile(r1, h1, tid, 1, "owner001", "bob003", "20261215_000000", 0, 12ULL * 1024ULL * 1024ULL, false);
+        CHECK(resFreshDenied.outcome == SwapOutcome::FreshSaveNeedsConfirmation);
+        CHECK(h1.commitCalls == 0);
+
+        // Intentional brand-new absent profile WITH explicit opt-in succeeds cleanly!
+        auto resFresh = Swap3dsSaveProfile(r1, h1, tid, 1, "owner001", "bob003", "20261215_000000", 0, 12ULL * 1024ULL * 1024ULL, true);
         CHECK(resFresh.outcome == SwapOutcome::Swapped);
         CHECK(h1.liveFiles.empty());
         CHECK(h1.commitCalls == 1);
@@ -1223,17 +1232,27 @@ void TestWave4TrackBIdentityLoaderTxAndBounds() {
 
     // 2. P1-05 & P1-07: Complete binary image validation + DLDI bounds validation
     {
+        uint8_t img9Zero[1024]{};
         uint8_t img9[1024]{};
+        img9[0] = 0xFE; img9[1] = 0xFF; img9[2] = 0xFF; img9[3] = 0xEA;
         uint8_t img7[sizeof(pload_header7_t) + 256]{};
         auto* h7 = reinterpret_cast<pload_header7_t*>(img7);
         bool hasPle1 = false;
         char err[128]{};
 
-        // Truncated ARM9 or odd entryPoint rejected
+        // Zero-filled ARM9 or truncated ARM9 or odd/unaligned entryPoint rejected
         h7->apiVersion = 4;
+        h7->entryPoint = 0x06000490u;
+        CHECK(!pload_validate_images(img9Zero, sizeof(img9Zero), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
         h7->entryPoint = 0x06000491u;  // Odd!
         h7->enhanced.magic = PLOAD_ENHANCED_MAGIC;
         CHECK(!pload_validate_images(img9, 256, img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+        CHECK(!pload_validate_images(img9, sizeof(img9), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+        h7->entryPoint = 0x06000492u;  // 2-byte unaligned ARM entryPoint!
+        CHECK(!pload_validate_images(img9, sizeof(img9), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+        h7->entryPoint = 0x06000480u;  // Overlaps PLE1 block!
+        CHECK(!pload_validate_images(img9, sizeof(img9), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+        h7->entryPoint = static_cast<uint32_t>(0x06000000u + sizeof(img7) - 2u);  // Truncated 2-byte instruction!
         CHECK(!pload_validate_images(img9, sizeof(img9), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
 
         // EntryPoint past binary end rejected
@@ -1444,6 +1463,179 @@ void TestWave5TrackCContractsAndGoldenVectors() {
     ++gPassed;
 }
 
+void TestRound2StorageSnapshotRecoveryAndContractHardening() {
+    using namespace aura;
+    const uint64_t tid = 0x000400000011C400ULL;
+    const std::string tidHex = FormatTitleId16Hex(tid);
+
+    // 1. P1-03: Preserve pre-existing valid .bak when dst is absent, incoming differs, & promotion rename fails;
+    //    reject "{}" from overriding valid journal .bak before semantic parsing.
+    {
+        const std::string dst = "/tmp/aura_r2_p103.json";
+        const std::string bak = dst + ".bak";
+        const std::string part = dst + ".part";
+        std::remove(dst.c_str());
+        std::remove(bak.c_str());
+        std::remove(part.c_str());
+
+        const std::string oldPayload = "{\"schemaVersion\":2,\"state\":\"RESTORING\",\"phase\":\"STAGED_A\",\"titleIdHex\":\"000400000011C400\",\"mediaType\":1,\"fromUid\":\"owner001\",\"toUid\":\"alice002\",\"outgoingSha256\":\"" +
+            std::string(64, 'a') + "\",\"incomingSha256\":\"" + std::string(64, 'b') + "\",\"fileCount\":1}\n";
+        FILE* fb = std::fopen(bak.c_str(), "wb");
+        CHECK(fb != nullptr);
+        std::fwrite(oldPayload.data(), 1, oldPayload.size(), fb);
+        std::fclose(fb);
+
+        // Simulate failed promotion rename where dst is absent -> replace into a non-existent parent/invalid or read-only dir?
+        // Test via aura_atomic_replace_file_ex with non-existent part first, AND read-only dst parent dir if possible,
+        // plus "{}" primary alongside valid journal .bak!
+        CHECK(aura_atomic_write_bytes(part.c_str(), "{\"other\":1}", 11));
+        std::remove((part + ".bak").c_str());
+        // Make a subdirectory named dst so rename(part, dst) fails with EISDIR!
+        swap_detail::EnsureDirTree(dst);
+        AuraByteSpan span{"{\"other\":1}", 11};
+        CHECK(!aura_atomic_replace_file_ex(part.c_str(), dst.c_str(), aura_validate_exact_bytes, &span, NULL, NULL));
+        CHECK(aura_fs_probe_file(bak.c_str()) == AURA_PROBE_REGULAR);
+        swap_detail::RemoveDirRecursive(dst);
+        std::remove(part.c_str());
+
+        // Write "{}" primary over valid journal .bak -> semantic recovery MUST restore valid journal!
+        FILE* fe = std::fopen(dst.c_str(), "wb");
+        CHECK(fe != nullptr);
+        std::fwrite("{}", 1, 2, fe);
+        std::fclose(fe);
+        CHECK(aura_recover_atomic_file_validated(dst.c_str(), ValidateSwapJournalFile, nullptr) ==
+              AURA_RECOVER_RESTORED_BAK);
+        SwapJournalRecord recJ;
+        CHECK(ParseSwapJournal(swap_detail::ReadTextFile(dst), recJ));
+        std::remove(dst.c_str());
+        std::remove(bak.c_str());
+    }
+
+    // 2. P0-02 (second cut during Step 2 rollback) & R2-05 (>128 KiB owner map collapse protection)
+    {
+        const std::string root = "/tmp/aura_r2_p002_r205";
+        swap_detail::RemoveDirRecursive(root);
+        MockSaveSwapHost host;
+        host.liveFiles = {{"/main.dat", {'A', 'N', 'E', 'W'}}};
+        const std::string shaNewA = ComputeSaveFingerprint(host.liveFiles);
+        const std::vector<SaveFileEntry> oldA = {{"/main.dat", {'A', 'O', 'L', 'D'}}};
+        const std::string shaOldA = ComputeSaveFingerprint(oldA);
+        const std::vector<SaveFileEntry> snapB = {{"/main.dat", {'B', 'S', 'N', 'P'}}};
+        const std::string shaB = ComputeSaveFingerprint(snapB);
+
+        std::string err;
+        CHECK(WriteSnapshotWithManifestAtomic(
+            Profile3dsTitleSaveDir(root, "alice002", tidHex),
+            Profile3dsTitleMetaFile(root, "alice002", tidHex), tidHex, snapB, shaB, err));
+
+        // Simulate crash mid-Step-2 after fromDir -> fromBak (holding A-old) while fromIncoming holds A-new!
+        const std::string fromDir = Profile3dsTitleSaveDir(root, "owner001", tidHex);
+        const std::string fromBak = fromDir + ".bak";
+        const std::string fromIncoming = fromDir + ".incoming";
+        CHECK(WriteSdSaveTree(fromBak, oldA));
+        CHECK(WriteSnapshotManifest(fromBak + ".meta.json", BuildSnapshotManifest(tidHex, oldA, shaOldA)));
+        CHECK(WriteSdSaveTree(fromIncoming, host.liveFiles));
+        CHECK(WriteSnapshotManifest(fromIncoming + ".meta.json", BuildSnapshotManifest(tidHex, host.liveFiles, shaNewA)));
+        SwapJournalRecord j;
+        j.schemaVersion = 2; j.state = "RESTORING"; j.phase = "PREPARING";
+        j.titleIdHex = tidHex; j.titleId = tid; j.mediaType = 1;
+        j.fromUid = "owner001"; j.toUid = "alice002";
+        j.outgoingSha256 = shaNewA; j.incomingSha256 = shaB; j.fileCount = 1;
+        CHECK(WriteSwapJournal(SwapJournalFile(root), j));
+
+        std::string note;
+        CHECK(RecoverInterruptedSwapEx(root, host, note) == RecoverOutcome::RolledBack);
+        std::vector<SaveFileEntry> restoredA;
+        CHECK(CollectSdSaveTree(fromDir, "", restoredA));
+        CHECK(ComputeSaveFingerprint(restoredA) == shaNewA);
+
+        // R2-05: 950 owner records (> 128 KiB) must load & round-trip without collapsing to empty!
+        std::vector<ActiveSaveOwnerRecord> bigOwners;
+        for (int i = 0; i < 950; ++i) {
+            bigOwners.push_back({FormatTitleId16Hex(0x0004000000100000ULL + static_cast<uint64_t>(i)), "owner001", shaNewA});
+        }
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(root), bigOwners));
+        std::vector<ActiveSaveOwnerRecord> loadedBig;
+        CHECK(LoadActiveSaveOwnersStrict(ActiveSaveOwnersFile(root), loadedBig, err));
+        CHECK(loadedBig.size() == 950);
+        swap_detail::RemoveDirRecursive(root);
+    }
+
+    // 3. P0-04 (mediaType: 257 & unknown keys rejected) + P2-14 (\uXXXX UTF-8 + bounds) + P2-11 (0x030C reset) + P1-09 (>8 rejected)
+    {
+        SwapJournalRecord sj;
+        CHECK(!ParseSwapJournal(
+            "{\"schemaVersion\":2,\"state\":\"RESTORING\",\"phase\":\"COMMITTING_B\",\"titleIdHex\":\"000400000011C400\",\"mediaType\":257,\"fromUid\":\"owner001\",\"toUid\":\"alice002\",\"outgoingSha256\":\"" +
+            std::string(64, 'a') + "\",\"incomingSha256\":\"" + std::string(64, 'b') + "\",\"fileCount\":1}", sj));
+
+        std::string decoded;
+        size_t pos = 0;
+        CHECK(detail::ParseJsonString("\"Jos\\u00e9 \\uD83C\\uDF38\"", pos, decoded));
+        CHECK(decoded == "Jos\xC3\xA9 \xF0\x9F\x8C\xB8");
+
+        UserProfile hk = DefaultOwnerProfile();
+        hk.exitComboKeys = 0x030C;  // Reserved L+R+Start+Select
+        ClampUserProfile(hk);
+        CHECK(hk.exitComboKeys == AURA_DEFAULT_QUICK_RETURN);
+
+        // 9 profiles in manifest MUST be rejected as corrupt instead of truncating before owner checks!
+        std::string nineJson = "{\"schemaVersion\":1,\"activeUid\":\"owner001\",\"showBootPicker\":true,\"profiles\":[";
+        nineJson += SerializeProfileJson(DefaultOwnerProfile());
+        for (int i = 1; i <= 8; ++i) {
+            UserProfile p = DefaultOwnerProfile();
+            p.isOwner = false;
+            p.uid8 = "user000" + std::to_string(i);
+            nineJson += "," + SerializeProfileJson(p);
+        }
+        nineJson += "]}";
+        ProfilesManifest m9;
+        CHECK(!ParseProfilesManifestJson(nineJson, m9));
+    }
+
+    // 4. P0-10 (all legacy CRC8 variants + FNV-32 binding collision detection) + R2-06 (quarantine retires matching journal)
+    {
+        char paths[4][AURA_MAX_SAVE_PATH]{};
+        size_t cnt = 0;
+        CHECK(aura_enumerate_legacy_crc8_saves("alice002", "NTR-AMCE", "/roms/nds/Mario Kart DS.nds", paths, 4, &cnt));
+        CHECK(cnt >= 3);
+
+        const std::string savMetaRoot = "/tmp/aura_r2_bind_test";
+        swap_detail::RemoveDirRecursive(savMetaRoot);
+        swap_detail::EnsureDirTree(savMetaRoot);
+        const std::string fakeSav = savMetaRoot + "/test.sav";
+        CHECK(aura_check_or_bind_ds_save_rom(fakeSav.c_str(), "/roms/nds/GameA.nds", true) == AURA_BIND_OK_NEW);
+        CHECK(aura_check_or_bind_ds_save_rom(fakeSav.c_str(), "sdmc:/roms/nds/GameA.nds", false) == AURA_BIND_OK_MATCH);
+        CHECK(aura_check_or_bind_ds_save_rom(fakeSav.c_str(), "/roms/nds/GameB.nds", false) == AURA_BIND_COLLISION);
+        swap_detail::RemoveDirRecursive(savMetaRoot);
+
+        // R2-06: External state C during active journal -> quarantine C -> assign C retires journal -> next recovery Clean!
+        const std::string qRoot = "/tmp/aura_r2_06_test";
+        swap_detail::RemoveDirRecursive(qRoot);
+        MockSaveSwapHost qHost;
+        const std::vector<SaveFileEntry> stA = {{"/main.dat", {'A'}}};
+        const std::vector<SaveFileEntry> stB = {{"/main.dat", {'B'}}};
+        const std::vector<SaveFileEntry> stC = {{"/main.dat", {'C', '!'}}};
+        const std::string shaA = ComputeSaveFingerprint(stA);
+        const std::string shaB = ComputeSaveFingerprint(stB);
+        std::string qErr;
+        CHECK(WriteSnapshotWithManifestAtomic(Profile3dsTitleSaveDir(qRoot, "alice002", tidHex),
+            Profile3dsTitleMetaFile(qRoot, "alice002", tidHex), tidHex, stB, shaB, qErr));
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(qRoot), {{tidHex, "owner001", shaA}}));
+        qHost.liveFiles = stA;
+        CHECK(Swap3dsSaveProfile(qRoot, qHost, tid, 1, "owner001", "alice002", "20261215", 3).outcome == SwapOutcome::StepFailed);
+        qHost.liveFiles = stC;
+        std::string note;
+        CHECK(RecoverInterruptedSwapEx(qRoot, qHost, note, "c1") == RecoverOutcome::BlockedNeedsIntervention);
+        const std::string qDir = qRoot + ProfilePaths::QuarantineDir() + "/" + tidHex + "_recc1";
+        CHECK(ResolveQuarantinedSaveEx(qRoot, &qHost, qDir, tid, "owner001", true, true, qErr));
+        CHECK(!aura_fs_file_exists(SwapJournalFile(qRoot).c_str()));
+        CHECK(RecoverInterruptedSwapEx(qRoot, qHost, note, "c2") == RecoverOutcome::Clean);
+        swap_detail::RemoveDirRecursive(qRoot);
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1464,6 +1656,7 @@ int main() {
     TestWave3OwnershipManifestConstraintsAndSessionSecurity();
     TestWave4TrackBIdentityLoaderTxAndBounds();
     TestWave5TrackCContractsAndGoldenVectors();
+    TestRound2StorageSnapshotRecoveryAndContractHardening();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

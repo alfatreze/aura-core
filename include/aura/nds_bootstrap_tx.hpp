@@ -204,14 +204,24 @@ inline BootstrapRestoreStatus RestoreNdsBootstrapIniTx(
     const std::string& backupIniPath,
     const std::string& txJsonPath) {
 
-    aura_recover_atomic_file_validated(globalIniPath.c_str(), aura_validate_nonempty_file, nullptr);
-    aura_recover_atomic_file_validated(backupIniPath.c_str(), aura_validate_nonempty_file, nullptr);
+    if (aura_recover_atomic_file_validated(globalIniPath.c_str(), aura_validate_nonempty_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        return BootstrapRestoreStatus::FailedPreserveEvidence;
+    }
+    if (aura_recover_atomic_file_validated(backupIniPath.c_str(), aura_validate_nonempty_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        return BootstrapRestoreStatus::FailedPreserveEvidence;
+    }
     if (aura_recover_atomic_file_validated(txJsonPath.c_str(), aura_validate_json_object_file, nullptr) ==
         AURA_RECOVER_BLOCKED_CORRUPT) {
         return BootstrapRestoreStatus::FailedPreserveEvidence;
     }
 
-    if (!aura_fs_file_exists(txJsonPath.c_str())) {
+    const AuraProbeStatus txProbe = aura_fs_probe_file(txJsonPath.c_str());
+    if (txProbe == AURA_PROBE_ERROR) {
+        return BootstrapRestoreStatus::FailedPreserveEvidence;
+    }
+    if (txProbe == AURA_PROBE_ABSENT) {
         return BootstrapRestoreStatus::Clean;
     }
 
@@ -221,13 +231,25 @@ inline BootstrapRestoreStatus RestoreNdsBootstrapIniTx(
         return BootstrapRestoreStatus::FailedPreserveEvidence;
     }
 
-    std::string liveSha;
-    const bool liveExists = aura_fs_file_exists(globalIniPath.c_str());
-    if (liveExists && ComputeFileSha256Hex(globalIniPath, liveSha)) {
+    const AuraProbeStatus liveProbe = aura_fs_probe_file(globalIniPath.c_str());
+    if (liveProbe == AURA_PROBE_ERROR) {
+        return BootstrapRestoreStatus::FailedPreserveEvidence;
+    }
+    const bool liveExists = (liveProbe == AURA_PROBE_REGULAR);
+    if (liveExists) {
+        std::string liveSha;
+        if (!ComputeFileSha256Hex(globalIniPath, liveSha)) {
+            return BootstrapRestoreStatus::FailedPreserveEvidence;
+        }
         if (liveSha != tx.stagedSha256) {
             // Another shell or user edited global nds-bootstrap.ini afterwards — NEVER overwrite their edits!
-            std::remove(backupIniPath.c_str());
-            std::remove(txJsonPath.c_str());
+            if (aura_fs_probe_file(backupIniPath.c_str()) == AURA_PROBE_REGULAR &&
+                std::remove(backupIniPath.c_str()) != 0) {
+                return BootstrapRestoreStatus::FailedPreserveEvidence;
+            }
+            if (std::remove(txJsonPath.c_str()) != 0) {
+                return BootstrapRestoreStatus::FailedPreserveEvidence;
+            }
             return BootstrapRestoreStatus::SkippedExternalModification;
         }
     }
@@ -240,16 +262,22 @@ inline BootstrapRestoreStatus RestoreNdsBootstrapIniTx(
         if (!aura_atomic_copy_file(backupIniPath.c_str(), globalIniPath.c_str())) {
             return BootstrapRestoreStatus::FailedPreserveEvidence;
         }
-        std::remove(backupIniPath.c_str());
-        std::remove(txJsonPath.c_str());
+        if (std::remove(backupIniPath.c_str()) != 0 || std::remove(txJsonPath.c_str()) != 0) {
+            return BootstrapRestoreStatus::FailedPreserveEvidence;
+        }
         return BootstrapRestoreStatus::RestoredOriginal;
     }
 
-    if (liveExists) {
-        std::remove(globalIniPath.c_str());
+    if (liveExists && std::remove(globalIniPath.c_str()) != 0) {
+        return BootstrapRestoreStatus::FailedPreserveEvidence;
     }
-    std::remove(backupIniPath.c_str());
-    std::remove(txJsonPath.c_str());
+    if (aura_fs_probe_file(backupIniPath.c_str()) == AURA_PROBE_REGULAR &&
+        std::remove(backupIniPath.c_str()) != 0) {
+        return BootstrapRestoreStatus::FailedPreserveEvidence;
+    }
+    if (std::remove(txJsonPath.c_str()) != 0) {
+        return BootstrapRestoreStatus::FailedPreserveEvidence;
+    }
     return BootstrapRestoreStatus::RemovedStagedOriginalAbsent;
 }
 

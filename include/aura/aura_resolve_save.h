@@ -1,11 +1,15 @@
 #pragma once
 
+#include "aura_atomic_fs.h"
+
 #include <ctype.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#define AURA_MAX_SAVE_PATH 256u
 
 #ifdef __cplusplus
 extern "C" {
@@ -180,6 +184,20 @@ static inline void aura_sanitize_gamecode4(const char* rawCode, char outCode[5])
     outCode[4] = '\0';
 }
 
+static inline void aura_raw_prefix4(const char* rawCode, char outCode[5]) {
+    size_t w = 0;
+    if (rawCode) {
+        for (size_t i = 0; rawCode[i] != '\0' && w < 4; ++i) {
+            unsigned char c = (unsigned char)rawCode[i];
+            if (c >= '0' && c <= '9') outCode[w++] = (char)c;
+            else if (c >= 'A' && c <= 'Z') outCode[w++] = (char)c;
+            else if (c >= 'a' && c <= 'z') outCode[w++] = (char)(c - 'a' + 'A');
+        }
+    }
+    while (w < 4) outCode[w++] = 'X';
+    outCode[4] = '\0';
+}
+
 /// @brief Legacy v1 CRC-8 save path resolver (`/_aura/p/<uid8>/nds/<GAMECODE4>_<crc8>.sav`) for conflict discovery & migration.
 static inline bool aura_resolve_legacy_crc8_save(
     const char* uid8,
@@ -212,6 +230,117 @@ static inline bool aura_resolve_legacy_crc8_save(
         return false;
     }
     return true;
+}
+
+/// @brief Enumerates all historical v1 CRC-8 save aliases (`CODE_crcRoot`, `NTR-prefix_crcRoot`,
+///        `CODE_crcNoRoot`, `NTR-prefix_crcNoRoot`) deduplicated in priority order (`P0-10`).
+static inline bool aura_enumerate_legacy_crc8_saves(
+    const char* uid8,
+    const char* rawGameCode,
+    const char* romPath,
+    char (*outPaths)[AURA_MAX_SAVE_PATH],
+    size_t maxPaths,
+    size_t* outCount) {
+
+    if (outCount) *outCount = 0;
+    if (!outPaths || maxPaths == 0 || !outCount) return false;
+
+    char canon[512];
+    if (!aura_canonicalize_rom_path(romPath, canon, sizeof(canon))) return false;
+    const char* unrooted = (canon[0] == '/' && canon[1] != '\0') ? (canon + 1) : canon;
+
+    char cleanUid[9];
+    aura_sanitize_uid8(uid8, cleanUid);
+    char strippedCode[5];
+    aura_sanitize_gamecode4(rawGameCode, strippedCode);
+    char rawCode[5];
+    aura_raw_prefix4(rawGameCode, rawCode);
+
+    const uint8_t crcRoot = aura_crc8_bytes(canon);
+    const uint8_t crcNoRoot = aura_crc8_bytes(unrooted);
+
+    const char* codes[2] = { strippedCode, rawCode };
+    const uint8_t crcs[2] = { crcRoot, crcNoRoot };
+
+    size_t count = 0;
+    for (int ci = 0; ci < 2 && count < maxPaths; ++ci) {
+        for (int ki = 0; ki < 2 && count < maxPaths; ++ki) {
+            char candidate[AURA_MAX_SAVE_PATH];
+            int n = snprintf(
+                candidate,
+                sizeof(candidate),
+                "/_aura/p/%s/nds/%s_%02x.sav",
+                cleanUid,
+                codes[ki],
+                (unsigned)crcs[ci]);
+            if (n <= 0 || (size_t)n >= sizeof(candidate)) continue;
+            bool dup = false;
+            for (size_t j = 0; j < count; ++j) {
+                if (strcmp(outPaths[j], candidate) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                memcpy(outPaths[count], candidate, (size_t)n + 1u);
+                ++count;
+            }
+        }
+    }
+    *outCount = count;
+    return count > 0;
+}
+
+typedef enum {
+    AURA_BIND_OK_NEW = 0,
+    AURA_BIND_OK_MATCH = 1,
+    AURA_BIND_COLLISION = 2,
+    AURA_BIND_ERROR = 3
+} AuraSaveBindResult;
+
+/// @brief Binds or checks a canonical ROM path sidecar (`<saveFsPath>.meta`) so FNV-32 collisions are detected (`P0-10`).
+static inline AuraSaveBindResult aura_check_or_bind_ds_save_rom(
+    const char* saveFsPath,
+    const char* rawRomPath,
+    bool writeIfMissing) {
+
+    if (!saveFsPath || saveFsPath[0] == '\0') return AURA_BIND_ERROR;
+    char canon[AURA_MAX_SAVE_PATH];
+    if (!aura_canonicalize_rom_path(rawRomPath, canon, sizeof(canon))) {
+        return AURA_BIND_ERROR;
+    }
+
+    char metaPath[320];
+    int mn = snprintf(metaPath, sizeof(metaPath), "%s.meta", saveFsPath);
+    if (mn <= 0 || (size_t)mn >= sizeof(metaPath)) return AURA_BIND_ERROR;
+
+    const AuraProbeStatus metaProbe = aura_fs_probe_file(metaPath);
+    if (metaProbe == AURA_PROBE_ERROR) return AURA_BIND_ERROR;
+
+    if (metaProbe == AURA_PROBE_REGULAR) {
+        FILE* f = fopen(metaPath, "rb");
+        if (!f) return AURA_BIND_ERROR;
+        char stored[AURA_MAX_SAVE_PATH + 8];
+        size_t n = fread(stored, 1, sizeof(stored) - 1, f);
+        bool err = ferror(f) != 0;
+        fclose(f);
+        if (err) return AURA_BIND_ERROR;
+        stored[n] = '\0';
+        while (n > 0 && (stored[n - 1] == '\n' || stored[n - 1] == '\r')) {
+            stored[--n] = '\0';
+        }
+        if (stored[0] == '\0') return AURA_BIND_ERROR;
+        return (strcmp(stored, canon) == 0) ? AURA_BIND_OK_MATCH : AURA_BIND_COLLISION;
+    }
+
+    const AuraProbeStatus savProbe = aura_fs_probe_file(saveFsPath);
+    if (savProbe == AURA_PROBE_ERROR) return AURA_BIND_ERROR;
+    if (!writeIfMissing) return AURA_BIND_OK_NEW;
+
+    char line[AURA_MAX_SAVE_PATH + 4];
+    int ln = snprintf(line, sizeof(line), "%s\n", canon);
+    if (ln <= 0 || (size_t)ln >= sizeof(line)) return AURA_BIND_ERROR;
+    return aura_atomic_write_bytes(metaPath, line, (size_t)ln) ? AURA_BIND_OK_NEW : AURA_BIND_ERROR;
 }
 
 /// @brief Shared DS/DSi save path resolver (FNV-32 collision-resistant identity):

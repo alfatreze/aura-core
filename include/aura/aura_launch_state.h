@@ -17,11 +17,12 @@ extern "C" {
 typedef struct {
     char uid8[9];
     char romPath[256];
-    char gameCode[8];
+    char gameCode[16];
     char savePath[256];
     char loaderId[32];
     char sessionId[24];
     uint64_t launchedAtUtc;
+    uint32_t playFramesPending;
     bool valid;
 } AuraLaunchState;
 
@@ -46,7 +47,7 @@ static inline bool aura_serialize_launch_state_json(
     size_t outSize) {
 
     if (!st || !outBuf || outSize < 128) return false;
-    char uid[9], rom[256], code[8], sav[256], ldr[32], sid[24];
+    char uid[9], rom[256], code[16], sav[256], ldr[32], sid[24];
     aura_launch_copy_clean_str(uid, sizeof(uid), st->uid8);
     aura_launch_copy_clean_str(rom, sizeof(rom), st->romPath);
     aura_launch_copy_clean_str(code, sizeof(code), st->gameCode);
@@ -64,7 +65,8 @@ static inline bool aura_serialize_launch_state_json(
         "  \"savePath\": \"%s\",\n"
         "  \"loaderId\": \"%s\",\n"
         "  \"sessionId\": \"%s\",\n"
-        "  \"launchedAtUtc\": %llu\n"
+        "  \"launchedAtUtc\": %llu,\n"
+        "  \"playFramesPending\": %u\n"
         "}\n",
         uid[0] ? uid : "owner001",
         rom,
@@ -72,7 +74,8 @@ static inline bool aura_serialize_launch_state_json(
         sav,
         ldr[0] ? ldr : "rasalopa",
         sid,
-        (unsigned long long)st->launchedAtUtc);
+        (unsigned long long)st->launchedAtUtc,
+        (unsigned)st->playFramesPending);
     return n > 0 && (size_t)n < outSize;
 }
 
@@ -126,6 +129,7 @@ static inline bool aura_parse_launch_state_json(const char* json, AuraLaunchStat
     aura_extract_json_str_field(json, "loaderId", out->loaderId, sizeof(out->loaderId));
     aura_extract_json_str_field(json, "sessionId", out->sessionId, sizeof(out->sessionId));
     out->launchedAtUtc = aura_extract_json_u64_field(json, "launchedAtUtc");
+    out->playFramesPending = (uint32_t)aura_extract_json_u64_field(json, "playFramesPending");
     out->valid = (out->uid8[0] != '\0' && out->romPath[0] != '\0');
     return out->valid;
 }
@@ -136,19 +140,43 @@ static inline bool aura_save_launch_state_atomic(const char* path, const AuraLau
     return aura_atomic_write_bytes(path, buf, strlen(buf));
 }
 
-static inline bool aura_peek_launch_state(const char* path, AuraLaunchState* out) {
-    if (!path || !out) return false;
+typedef enum {
+    AURA_LAUNCH_PEEK_OK = 0,
+    AURA_LAUNCH_PEEK_MISSING = 1,
+    AURA_LAUNCH_PEEK_IO_ERROR = 2,
+    AURA_LAUNCH_PEEK_CORRUPT = 3
+} AuraLaunchPeekStatus;
+
+static inline AuraLaunchPeekStatus aura_peek_launch_state_status(const char* path, AuraLaunchState* out) {
+    if (!path || !out) return AURA_LAUNCH_PEEK_IO_ERROR;
     memset(out, 0, sizeof(*out));
-    aura_recover_atomic_file(path);
+    if (aura_recover_atomic_file_validated(path, aura_validate_json_object_file, NULL) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        const AuraProbeStatus p = aura_fs_probe_file(path);
+        return (p == AURA_PROBE_REGULAR) ? AURA_LAUNCH_PEEK_CORRUPT : AURA_LAUNCH_PEEK_IO_ERROR;
+    }
+
+    const AuraProbeStatus probe = aura_fs_probe_file(path);
+    if (probe == AURA_PROBE_ABSENT) return AURA_LAUNCH_PEEK_MISSING;
+    if (probe == AURA_PROBE_ERROR) return AURA_LAUNCH_PEEK_IO_ERROR;
 
     FILE* f = fopen(path, "rb");
-    if (!f) return false;
+    if (!f) return (errno == ENOENT) ? AURA_LAUNCH_PEEK_MISSING : AURA_LAUNCH_PEEK_IO_ERROR;
     char buf[1024];
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
+    bool ioErr = ferror(f) != 0;
+    if (fclose(f) != 0 || ioErr) {
+        return AURA_LAUNCH_PEEK_IO_ERROR;
+    }
     buf[n] = '\0';
 
-    return aura_parse_launch_state_json(buf, out);
+    return aura_parse_launch_state_json(buf, out)
+        ? AURA_LAUNCH_PEEK_OK
+        : AURA_LAUNCH_PEEK_CORRUPT;
+}
+
+static inline bool aura_peek_launch_state(const char* path, AuraLaunchState* out) {
+    return aura_peek_launch_state_status(path, out) == AURA_LAUNCH_PEEK_OK;
 }
 
 static inline bool aura_ack_launch_state(const char* path) {
@@ -159,18 +187,14 @@ static inline bool aura_ack_launch_state(const char* path) {
     snprintf(bakPath, sizeof(bakPath), "%s.bak", path);
     remove(partPath);
     remove(bakPath);
-    return remove(path) == 0 || !aura_fs_file_exists(path);
+    return remove(path) == 0 || aura_fs_probe_file(path) == AURA_PROBE_ABSENT;
 }
 
 static inline bool aura_load_and_consume_launch_state(const char* path, AuraLaunchState* out) {
-    if (!aura_peek_launch_state(path, out)) {
-        if (path && aura_fs_file_exists(path)) {
-            aura_ack_launch_state(path);
-        }
+    if (aura_peek_launch_state_status(path, out) != AURA_LAUNCH_PEEK_OK) {
         return false;
     }
-    aura_ack_launch_state(path);
-    return true;
+    return aura_ack_launch_state(path);
 }
 
 /// @brief Extracts playframes=<N> from argv when returning from rasalopa/enhanced Pico-Loader.

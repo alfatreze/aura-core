@@ -36,11 +36,25 @@ typedef struct {
     uint64_t size;
 } AuraHashExpect;
 
-static inline bool aura_fs_file_exists(const char* path) {
-    if (!path || path[0] == '\0') return false;
+typedef enum {
+    AURA_PROBE_ABSENT = 0,
+    AURA_PROBE_REGULAR = 1,
+    AURA_PROBE_ERROR = 2
+} AuraProbeStatus;
+
+static inline AuraProbeStatus aura_fs_probe_file(const char* path) {
+    if (!path || path[0] == '\0') return AURA_PROBE_ERROR;
     struct stat st;
     memset(&st, 0, sizeof(st));
-    return stat(path, &st) == 0 && !S_ISDIR(st.st_mode);
+    errno = 0;
+    if (stat(path, &st) == 0) {
+        return S_ISDIR(st.st_mode) ? AURA_PROBE_ERROR : AURA_PROBE_REGULAR;
+    }
+    return (errno == ENOENT) ? AURA_PROBE_ABSENT : AURA_PROBE_ERROR;
+}
+
+static inline bool aura_fs_file_exists(const char* path) {
+    return aura_fs_probe_file(path) == AURA_PROBE_REGULAR;
 }
 
 static inline bool aura_fs_sync_file(FILE* f) {
@@ -249,15 +263,20 @@ static inline bool aura_validate_fnv64_size(const char* path, void* ctx) {
     return ok && total == expected->size && h == expected->fnv64;
 }
 
-/// @brief Validated crash-safe replacement: verifies staging -> swaps dst to .bak -> commits part -> reopens & validates dst -> deletes .bak.
-static inline bool aura_atomic_replace_file_validated(
+/// @brief Validated crash-safe replacement separating new-payload validation from prior-generation validation (`P1-03`).
+///        NEVER unlinks a pre-existing valid `.bak` before `partPath -> dstPath` succeeds and passes `payloadValidator`.
+static inline bool aura_atomic_replace_file_ex(
     const char* partPath,
     const char* dstPath,
-    aura_fs_validator_fn validator,
-    void* ctx) {
-    if (!partPath || !dstPath || !aura_fs_file_exists(partPath)) return false;
+    aura_fs_validator_fn payloadValidator,
+    void* payloadCtx,
+    aura_fs_validator_fn genValidator,
+    void* genCtx) {
+    if (aura_fs_probe_file(partPath) != AURA_PROBE_REGULAR || !dstPath || dstPath[0] == '\0') {
+        return false;
+    }
 
-    if (validator && !validator(partPath, ctx)) {
+    if (payloadValidator && !payloadValidator(partPath, payloadCtx)) {
         return false;
     }
 
@@ -265,17 +284,25 @@ static inline bool aura_atomic_replace_file_validated(
     int bn = snprintf(bakPath, sizeof(bakPath), "%s.bak", dstPath);
     if (bn <= 0 || (size_t)bn >= sizeof(bakPath)) return false;
 
-    bool dstExists = aura_fs_file_exists(dstPath);
-    bool bakExists = aura_fs_file_exists(bakPath);
-    bool createdOrKeptBak = false;
+    const AuraProbeStatus dstProbe = aura_fs_probe_file(dstPath);
+    const AuraProbeStatus bakProbe = aura_fs_probe_file(bakPath);
+    if (dstProbe == AURA_PROBE_ERROR || bakProbe == AURA_PROBE_ERROR) {
+        return false;
+    }
+
+    const bool dstExists = (dstProbe == AURA_PROBE_REGULAR);
+    const bool bakExists = (bakProbe == AURA_PROBE_REGULAR);
+    aura_fs_validator_fn oldCheck = genValidator ? genValidator : aura_validate_nonempty_file;
+    bool movedDstToBak = false;
+    bool keptPreexistingBak = false;
 
     if (dstExists) {
-        if (bakExists && validator && !validator(dstPath, ctx) && validator(bakPath, ctx)) {
+        if (bakExists && !oldCheck(dstPath, genCtx) && oldCheck(bakPath, genCtx)) {
             // Preserve valid .bak rather than clobbering it with an already-corrupt dst.
             if (remove(dstPath) != 0) {
                 return false;
             }
-            createdOrKeptBak = true;
+            keptPreexistingBak = true;
         } else {
             if (bakExists && remove(bakPath) != 0) {
                 return false;
@@ -283,45 +310,54 @@ static inline bool aura_atomic_replace_file_validated(
             if (rename(dstPath, bakPath) != 0) {
                 return false;
             }
-            createdOrKeptBak = true;
+            movedDstToBak = true;
         }
     } else if (bakExists) {
-        if (!validator || validator(bakPath, ctx)) {
-            createdOrKeptBak = true;
-        } else {
-            remove(bakPath);
-        }
+        // Never unlink a pre-existing .bak before part -> dst succeeds and verifies!
+        keptPreexistingBak = true;
     }
 
     if (rename(partPath, dstPath) != 0) {
-        if (createdOrKeptBak && !aura_fs_file_exists(dstPath) && aura_fs_file_exists(bakPath)) {
-            rename(bakPath, dstPath);
+        if (movedDstToBak && aura_fs_probe_file(dstPath) == AURA_PROBE_ABSENT &&
+            aura_fs_probe_file(bakPath) == AURA_PROBE_REGULAR) {
+            (void)rename(bakPath, dstPath);
         }
         return false;
     }
 
-    bool verified = validator ? validator(dstPath, ctx) : aura_fs_file_exists(dstPath);
+    bool verified = payloadValidator
+        ? payloadValidator(dstPath, payloadCtx)
+        : (aura_fs_probe_file(dstPath) == AURA_PROBE_REGULAR);
     if (!verified) {
-        remove(dstPath);
-        if (createdOrKeptBak && aura_fs_file_exists(bakPath)) {
-            rename(bakPath, dstPath);
+        (void)remove(dstPath);
+        if (movedDstToBak && aura_fs_probe_file(bakPath) == AURA_PROBE_REGULAR) {
+            (void)rename(bakPath, dstPath);
         }
         return false;
     }
 
-    if (createdOrKeptBak && aura_fs_file_exists(bakPath)) {
-        remove(bakPath);
+    if ((movedDstToBak || keptPreexistingBak) && aura_fs_probe_file(bakPath) == AURA_PROBE_REGULAR) {
+        (void)remove(bakPath);
     }
     aura_fs_sync_parent_dir(dstPath);
     return true;
 }
 
-/// @brief Backwards-compatible atomic file swap.
-static inline bool aura_atomic_replace_file(const char* partPath, const char* dstPath) {
-    return aura_atomic_replace_file_validated(partPath, dstPath, NULL, NULL);
+/// @brief Validated crash-safe replacement using an independent generation validator.
+static inline bool aura_atomic_replace_file_validated(
+    const char* partPath,
+    const char* dstPath,
+    aura_fs_validator_fn validator,
+    void* ctx) {
+    return aura_atomic_replace_file_ex(partPath, dstPath, validator, ctx, validator, ctx);
 }
 
-/// @brief Atomically writes a buffer to dstPath via <dstPath>.part, sync+close check, and reopened exact-byte validation.
+/// @brief Backwards-compatible atomic file swap.
+static inline bool aura_atomic_replace_file(const char* partPath, const char* dstPath) {
+    return aura_atomic_replace_file_ex(partPath, dstPath, NULL, NULL, NULL, NULL);
+}
+
+/// @brief Atomically writes a buffer to dstPath via <dstPath>.part, preserving any existing .bak until exact bytes commit.
 static inline bool aura_atomic_write_bytes(const char* dstPath, const void* data, size_t len) {
     if (!dstPath || (!data && len > 0)) return false;
 
@@ -352,7 +388,7 @@ static inline bool aura_atomic_write_bytes(const char* dstPath, const void* data
     AuraByteSpan span;
     span.data = data;
     span.len = len;
-    if (!aura_atomic_replace_file_validated(partPath, dstPath, aura_validate_exact_bytes, &span)) {
+    if (!aura_atomic_replace_file_ex(partPath, dstPath, aura_validate_exact_bytes, &span, NULL, NULL)) {
         remove(partPath);
         return false;
     }
@@ -412,31 +448,39 @@ static inline bool aura_atomic_copy_file(const char* srcPath, const char* dstPat
     AuraHashExpect expectHash;
     expectHash.fnv64 = fnv;
     expectHash.size = totalBytes;
-    if (!aura_atomic_replace_file_validated(partPath, dstPath, aura_validate_fnv64_size, &expectHash)) {
+    if (!aura_atomic_replace_file_ex(partPath, dstPath, aura_validate_fnv64_size, &expectHash, NULL, NULL)) {
         remove(partPath);
         return false;
     }
     return true;
 }
 
-/// @brief Boot-time crash recovery selecting a validated generation instead of trusting file existence.
+/// @brief Boot-time crash recovery selecting a validated generation instead of trusting file existence (`P1-03`).
+///        Fails closed (`AURA_RECOVER_BLOCKED_CORRUPT`) on probe errors without unlinking uncertain generations.
 static inline AuraAtomicRecoverStatus aura_recover_atomic_file_validated(
     const char* dstPath,
     aura_fs_validator_fn validator,
     void* ctx) {
-    if (!dstPath || dstPath[0] == '\0') return AURA_RECOVER_CLEAN;
+    if (!dstPath || dstPath[0] == '\0') return AURA_RECOVER_BLOCKED_CORRUPT;
 
     char bakPath[320];
     char partPath[320];
     int bn = snprintf(bakPath, sizeof(bakPath), "%s.bak", dstPath);
     int pn = snprintf(partPath, sizeof(partPath), "%s.part", dstPath);
     if (bn <= 0 || (size_t)bn >= sizeof(bakPath) || pn <= 0 || (size_t)pn >= sizeof(partPath)) {
-        return AURA_RECOVER_CLEAN;
+        return AURA_RECOVER_BLOCKED_CORRUPT;
     }
 
-    bool dstExists = aura_fs_file_exists(dstPath);
-    bool bakExists = aura_fs_file_exists(bakPath);
-    bool partExists = aura_fs_file_exists(partPath);
+    const AuraProbeStatus dstProbe = aura_fs_probe_file(dstPath);
+    const AuraProbeStatus bakProbe = aura_fs_probe_file(bakPath);
+    const AuraProbeStatus partProbe = aura_fs_probe_file(partPath);
+    if (dstProbe == AURA_PROBE_ERROR || bakProbe == AURA_PROBE_ERROR || partProbe == AURA_PROBE_ERROR) {
+        return AURA_RECOVER_BLOCKED_CORRUPT;
+    }
+
+    const bool dstExists = (dstProbe == AURA_PROBE_REGULAR);
+    const bool bakExists = (bakProbe == AURA_PROBE_REGULAR);
+    const bool partExists = (partProbe == AURA_PROBE_REGULAR);
 
     aura_fs_validator_fn genCheck = validator ? validator : aura_validate_nonempty_file;
     bool dstValid = dstExists && genCheck(dstPath, ctx);
@@ -456,6 +500,9 @@ static inline AuraAtomicRecoverStatus aura_recover_atomic_file_validated(
         if (rename(bakPath, dstPath) != 0) {
             return AURA_RECOVER_BLOCKED_CORRUPT;
         }
+        if (!genCheck(dstPath, ctx)) {
+            return AURA_RECOVER_BLOCKED_CORRUPT;
+        }
         if (partExists) remove(partPath);
         aura_fs_sync_parent_dir(dstPath);
         return AURA_RECOVER_RESTORED_BAK;
@@ -468,13 +515,16 @@ static inline AuraAtomicRecoverStatus aura_recover_atomic_file_validated(
         if (rename(partPath, dstPath) != 0) {
             return AURA_RECOVER_BLOCKED_CORRUPT;
         }
+        if (!genCheck(dstPath, ctx)) {
+            return AURA_RECOVER_BLOCKED_CORRUPT;
+        }
         if (bakExists) remove(bakPath);
         aura_fs_sync_parent_dir(dstPath);
         return AURA_RECOVER_PROMOTED_PART;
     }
 
     if (dstExists || bakExists || partExists) {
-        // Every generation is corrupt/unvalidated — block cleanly without deleting evidence!
+        // Every generation is corrupt/unvalidated/unreadable — block cleanly without deleting evidence!
         return AURA_RECOVER_BLOCKED_CORRUPT;
     }
 
