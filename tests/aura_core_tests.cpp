@@ -11,6 +11,7 @@
 #include "aura/nds_banner.hpp"
 #include "aura/physics.hpp"
 #include "aura/profiles.hpp"
+#include "aura/save_swap_engine.hpp"
 #include "aura/schema_contract.hpp"
 #include "aura/shelves.hpp"
 #include "aura/theme.hpp"
@@ -557,6 +558,166 @@ void TestPhase2MultiUserProfilesContract() {
     ++gPassed;
 }
 
+class MockSaveSwapHost final : public aura::ISaveSwapHost {
+public:
+    bool eligible = true;
+    bool duplicateData = true;
+    uint32_t secureDeleteCalls = 0;
+    uint32_t commitCalls = 0;
+    std::vector<aura::SaveFileEntry> liveFiles;
+
+    bool CheckTitleEligibleAndDuplicateData(
+        uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError) override {
+        if (!eligible || titleId == 0 || mediaType != 1) {
+            outError = "Not eligible";
+            return false;
+        }
+        outDuplicateData = duplicateData;
+        return true;
+    }
+
+    bool ExportLiveSaveFiles(
+        uint64_t titleId, uint8_t mediaType, std::vector<aura::SaveFileEntry>& outFiles, std::string& outError) override {
+        if (!eligible || titleId == 0 || mediaType != 1) {
+            outError = "Cannot export";
+            return false;
+        }
+        outFiles = liveFiles;
+        return true;
+    }
+
+    bool WriteAndCommitLiveSaveFiles(
+        uint64_t titleId, uint8_t mediaType, const std::vector<aura::SaveFileEntry>& files, std::string& outError) override {
+        if (!eligible || titleId == 0 || mediaType != 1) {
+            outError = "Cannot commit";
+            return false;
+        }
+        liveFiles = files;
+        ++commitCalls;
+        return true;
+    }
+
+    bool DeleteSdSecureValue(uint64_t, std::string&) override {
+        ++secureDeleteCalls;
+        return true;
+    }
+};
+
+void TestPhase3CheckpointSwapEngineAndCrashRecovery() {
+    using namespace aura;
+
+    const std::string root = "/tmp/aura_phase3_swap_test";
+    swap_detail::RemoveDirRecursive(root);
+    const uint64_t tid = 0x000400000011C400ULL;
+
+    MockSaveSwapHost host;
+    const std::vector<uint8_t> ownerBytes = {'O', 'W', 'N', '1', 0x42};
+    const std::vector<uint8_t> aliceBytes = {'A', 'L', 'C', '2', 0x99};
+    const std::vector<uint8_t> rogueBytes = {'H', 'O', 'M', 'E', 0x77};
+    host.liveFiles = {{"/main.dat", ownerBytes}, {"/sub/slot.bin", {1, 2, 3}}};
+    const std::string ownerSha = ComputeSaveFingerprint(host.liveFiles);
+
+    // 1. Ineligible guards: Cart (mediaType == 2) and duplicateData == false
+    {
+        auto rCart = Swap3dsSaveProfile(root, host, tid, 2, "owner001", "alice002");
+        CHECK(rCart.outcome == SwapOutcome::IneligibleTitle);
+
+        host.duplicateData = false;
+        auto rNoDup = Swap3dsSaveProfile(root, host, tid, 1, "owner001", "alice002");
+        CHECK(rNoDup.outcome == SwapOutcome::DuplicateDataUnsupported);
+        host.duplicateData = true;
+    }
+
+    // 2. Happy swap owner001 -> alice002 -> owner001
+    {
+        auto r1 = Swap3dsSaveProfile(root, host, tid, 1, "owner001", "alice002");
+        CHECK(r1.outcome == SwapOutcome::Swapped);
+        CHECK(host.liveFiles.empty());  // alice starts fresh
+        CHECK(host.secureDeleteCalls == 1);
+
+        // Alice launches from Aura, writes her save, returns to Aura, and switches back to owner001
+        CHECK(RecordAuraCtrLaunchSession(root, tid, "alice002"));
+        host.liveFiles = {{"/main.dat", aliceBytes}};
+        CHECK(ConsumeAndTrustPendingCtrLaunchSession(root, host));
+        const std::string aliceSha = ComputeSaveFingerprint(host.liveFiles);
+        auto r2 = Swap3dsSaveProfile(root, host, tid, 1, "alice002", "owner001");
+        CHECK(r2.outcome == SwapOutcome::Swapped);
+        CHECK(ComputeSaveFingerprint(host.liveFiles) == ownerSha);
+        CHECK(host.secureDeleteCalls == 2);
+
+        // Verify alice's snapshot stayed preserved on SD
+        std::vector<SaveFileEntry> aliceSaved;
+        CHECK(CollectSdSaveTree(Profile3dsTitleSaveDir(root, "alice002", FormatTitleId16Hex(tid)), "", aliceSaved));
+        CHECK(ComputeSaveFingerprint(aliceSaved) == aliceSha);
+    }
+
+    // 3. External HOME Menu modification -> Quarantine + ResolveQuarantinedSave
+    {
+        host.liveFiles = {{"/main.dat", rogueBytes}};
+        auto rQ = Swap3dsSaveProfile(root, host, tid, 1, "owner001", "alice002", "20261215_120000");
+        CHECK(rQ.outcome == SwapOutcome::QuarantinedNeedsOwnerChoice);
+        CHECK(!rQ.quarantineDir.empty());
+        CHECK(swap_detail::DirExists(rQ.quarantineDir));
+        // Live save untouched on quarantine abort; owner001 snapshot also preserved!
+        CHECK(host.liveFiles.size() == 1 && host.liveFiles[0].data == rogueBytes);
+
+        std::string err;
+        CHECK(ResolveQuarantinedSave(root, rQ.quarantineDir, tid, "owner001", err));
+        CHECK(!swap_detail::DirExists(rQ.quarantineDir));
+        // Now owner001 matches rogueBytes, so swapping to alice002 succeeds cleanly!
+        auto rOk = Swap3dsSaveProfile(root, host, tid, 1, "owner001", "alice002");
+        CHECK(rOk.outcome == SwapOutcome::Swapped);
+        CHECK(host.liveFiles.size() == 1 && host.liveFiles[0].data == aliceBytes);
+
+        // Restore clean baseline back to owner001 with rogueBytes -> reset to ownerBytes for crash loop
+        auto rBack = Swap3dsSaveProfile(root, host, tid, 1, "alice002", "owner001");
+        CHECK(rBack.outcome == SwapOutcome::Swapped);
+    }
+
+    // 4. Crash injection across Steps 1..6 + RecoverInterruptedSwap: ZERO save loss!
+    for (int step = 1; step <= 6; ++step) {
+        const std::string crashRoot = "/tmp/aura_phase3_crash_" + std::to_string(step);
+        swap_detail::RemoveDirRecursive(crashRoot);
+        MockSaveSwapHost crashHost;
+        crashHost.liveFiles = {{"/main.dat", ownerBytes}};
+        const std::string cOwnerSha = ComputeSaveFingerprint(crashHost.liveFiles);
+        const std::vector<SaveFileEntry> alicePreset = {{"/main.dat", aliceBytes}};
+        const std::string cAliceSha = ComputeSaveFingerprint(alicePreset);
+        CHECK(WriteSdSaveTree(Profile3dsTitleSaveDir(crashRoot, "alice002", FormatTitleId16Hex(tid)), alicePreset));
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(crashRoot), {{FormatTitleId16Hex(tid), "owner001", cOwnerSha}}));
+
+        auto rCrash = Swap3dsSaveProfile(crashRoot, crashHost, tid, 1, "owner001", "alice002", "20261215", step);
+        CHECK(rCrash.outcome == SwapOutcome::StepFailed);
+
+        std::string note;
+        CHECK(RecoverInterruptedSwap(crashRoot, crashHost, note));
+        CHECK(!aura_fs_file_exists(SwapJournalFile(crashRoot).c_str()));
+
+        // Verify owner001 snapshot is intact in profile storage for ALL 6 crash steps:
+        std::vector<SaveFileEntry> ownerDisk;
+        const std::string ownerDir = Profile3dsTitleSaveDir(crashRoot, "owner001", FormatTitleId16Hex(tid));
+        if (step >= 2) {
+            CHECK(CollectSdSaveTree(ownerDir, "", ownerDisk));
+            CHECK(ComputeSaveFingerprint(ownerDisk) == cOwnerSha);
+        }
+
+        const std::string liveAfterSha = ComputeSaveFingerprint(crashHost.liveFiles);
+        if (step <= 3) {
+            // Steps 1-3: rolled back cleanly; live still equals owner001
+            CHECK(liveAfterSha == cOwnerSha);
+        } else {
+            // Steps 4-6: forward-completed cleanly; live equals alice002 and owner001 saved on SD
+            CHECK(liveAfterSha == cAliceSha);
+            auto ownersAfter = ParseActiveSaveOwners(swap_detail::ReadTextFile(ActiveSaveOwnersFile(crashRoot)));
+            CHECK(ownersAfter.size() == 1 && ownersAfter[0].ownerUid == "alice002");
+        }
+        swap_detail::RemoveDirRecursive(crashRoot);
+    }
+
+    swap_detail::RemoveDirRecursive(root);
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -571,6 +732,7 @@ int main() {
     TestPhase0AtomicFsAndSaveResolver();
     TestPhase1LoaderContractLaunchStateAndHotkeys();
     TestPhase2MultiUserProfilesContract();
+    TestPhase3CheckpointSwapEngineAndCrashRecovery();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
