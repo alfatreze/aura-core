@@ -20,6 +20,7 @@ typedef struct {
     char gameCode[8];
     char savePath[256];
     char loaderId[32];
+    char sessionId[24];
     uint64_t launchedAtUtc;
     bool valid;
 } AuraLaunchState;
@@ -45,12 +46,13 @@ static inline bool aura_serialize_launch_state_json(
     size_t outSize) {
 
     if (!st || !outBuf || outSize < 128) return false;
-    char uid[9], rom[256], code[8], sav[256], ldr[32];
+    char uid[9], rom[256], code[8], sav[256], ldr[32], sid[24];
     aura_launch_copy_clean_str(uid, sizeof(uid), st->uid8);
     aura_launch_copy_clean_str(rom, sizeof(rom), st->romPath);
     aura_launch_copy_clean_str(code, sizeof(code), st->gameCode);
     aura_launch_copy_clean_str(sav, sizeof(sav), st->savePath);
     aura_launch_copy_clean_str(ldr, sizeof(ldr), st->loaderId);
+    aura_launch_copy_clean_str(sid, sizeof(sid), st->sessionId);
 
     int n = snprintf(
         outBuf,
@@ -61,6 +63,7 @@ static inline bool aura_serialize_launch_state_json(
         "  \"gameCode\": \"%s\",\n"
         "  \"savePath\": \"%s\",\n"
         "  \"loaderId\": \"%s\",\n"
+        "  \"sessionId\": \"%s\",\n"
         "  \"launchedAtUtc\": %llu\n"
         "}\n",
         uid[0] ? uid : "owner001",
@@ -68,6 +71,7 @@ static inline bool aura_serialize_launch_state_json(
         code,
         sav,
         ldr[0] ? ldr : "rasalopa",
+        sid,
         (unsigned long long)st->launchedAtUtc);
     return n > 0 && (size_t)n < outSize;
 }
@@ -120,6 +124,7 @@ static inline bool aura_parse_launch_state_json(const char* json, AuraLaunchStat
     aura_extract_json_str_field(json, "gameCode", out->gameCode, sizeof(out->gameCode));
     aura_extract_json_str_field(json, "savePath", out->savePath, sizeof(out->savePath));
     aura_extract_json_str_field(json, "loaderId", out->loaderId, sizeof(out->loaderId));
+    aura_extract_json_str_field(json, "sessionId", out->sessionId, sizeof(out->sessionId));
     out->launchedAtUtc = aura_extract_json_u64_field(json, "launchedAtUtc");
     out->valid = (out->uid8[0] != '\0' && out->romPath[0] != '\0');
     return out->valid;
@@ -131,7 +136,7 @@ static inline bool aura_save_launch_state_atomic(const char* path, const AuraLau
     return aura_atomic_write_bytes(path, buf, strlen(buf));
 }
 
-static inline bool aura_load_and_consume_launch_state(const char* path, AuraLaunchState* out) {
+static inline bool aura_peek_launch_state(const char* path, AuraLaunchState* out) {
     if (!path || !out) return false;
     memset(out, 0, sizeof(*out));
     aura_recover_atomic_file(path);
@@ -143,9 +148,29 @@ static inline bool aura_load_and_consume_launch_state(const char* path, AuraLaun
     fclose(f);
     buf[n] = '\0';
 
-    bool ok = aura_parse_launch_state_json(buf, out);
-    remove(path);
-    return ok;
+    return aura_parse_launch_state_json(buf, out);
+}
+
+static inline bool aura_ack_launch_state(const char* path) {
+    if (!path || path[0] == '\0') return false;
+    char partPath[320];
+    char bakPath[320];
+    snprintf(partPath, sizeof(partPath), "%s.part", path);
+    snprintf(bakPath, sizeof(bakPath), "%s.bak", path);
+    remove(partPath);
+    remove(bakPath);
+    return remove(path) == 0 || !aura_fs_file_exists(path);
+}
+
+static inline bool aura_load_and_consume_launch_state(const char* path, AuraLaunchState* out) {
+    if (!aura_peek_launch_state(path, out)) {
+        if (path && aura_fs_file_exists(path)) {
+            aura_ack_launch_state(path);
+        }
+        return false;
+    }
+    aura_ack_launch_state(path);
+    return true;
 }
 
 /// @brief Extracts playframes=<N> from argv when returning from rasalopa/enhanced Pico-Loader.

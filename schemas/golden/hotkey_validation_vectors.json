@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "vectors": [
+    {
+      "name": "default_valid_triple",
+      "quickReturnMask": 2944,
+      "igmMask": 1792,
+      "rtsMask": 897,
+      "valid": true
+    },
+    {
+      "name": "unsupported_bit_12",
+      "quickReturnMask": 4097,
+      "igmMask": 0,
+      "rtsMask": 0,
+      "valid": false
+    },
+    {
+      "name": "single_button_A",
+      "quickReturnMask": 1,
+      "igmMask": 0,
+      "rtsMask": 0,
+      "valid": false
+    },
+    {
+      "name": "sdk_soft_reset_in_quick_return",
+      "quickReturnMask": 780,
+      "igmMask": 0,
+      "rtsMask": 0,
+      "valid": false
+    },
+    {
+      "name": "sdk_soft_reset_in_rts",
+      "quickReturnMask": 2944,
+      "igmMask": 0,
+      "rtsMask": 780,
+      "valid": false
+    },
+    {
+      "name": "slipperstree_rts_a_in_quick_return",
+      "quickReturnMask": 897,
+      "igmMask": 0,
+      "rtsMask": 0,
+      "valid": false
+    },
+    {
+      "name": "slipperstree_rts_b_in_igm",
+      "quickReturnMask": 2944,
+      "igmMask": 898,
+      "rtsMask": 0,
+      "valid": false
+    },
+    {
+      "name": "duplicate_quick_return_and_igm",
+      "quickReturnMask": 2944,
+      "igmMask": 2944,
+      "rtsMask": 0,
+      "valid": false
+    },
+    {
+      "name": "duplicate_igm_and_rts",
+      "quickReturnMask": 2944,
+      "igmMask": 1792,
+      "rtsMask": 1792,
+      "valid": false
+    },
+    {
+      "name": "zeros_allowed_when_unset",
+      "quickReturnMask": 2944,
+      "igmMask": 0,
+      "rtsMask": 0,
+      "valid": true
+    }
+  ]
+}

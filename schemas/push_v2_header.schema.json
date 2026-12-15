@@ -16,7 +16,7 @@
   ],
   "properties": {
     "version": { "type": "integer", "const": 2 },
-    "kind": { "type": "integer", "minimum": 1, "maximum": 4 },
+    "kind": { "type": "integer", "minimum": 1, "maximum": 6 },
     "filename": { "type": "string", "minLength": 1, "maxLength": 128 },
     "payloadSize": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
     "titleIdHex": { "type": "string", "pattern": "^[0-9A-Fa-f]{16}$" },

@@ -12,6 +12,7 @@
 #include "aura/nds_bootstrap_tx.hpp"
 #include "aura/physics.hpp"
 #include "aura/pico_swap_protocol.hpp"
+#include "aura/profile_state_format.hpp"
 #include "aura/profiles.hpp"
 #include "aura/save_swap_engine.hpp"
 #include "aura/schema_contract.hpp"
@@ -1326,6 +1327,123 @@ void TestWave4TrackBIdentityLoaderTxAndBounds() {
     ++gPassed;
 }
 
+void TestWave5TrackCContractsAndGoldenVectors() {
+    using namespace aura;
+
+    // 1. P1-08: ComputeSaveFingerprint const-ref & Swap3dsSaveProfile budget guard before mutation
+    {
+        std::vector<SaveFileEntry> entries = {
+            {"/sub/slot.part", {'P', 'A', 'R', 'T'}, false},
+            {"/emptydir", {}, true},
+            {"/main.bak", {'B', 'A', 'K'}, false},
+            {"/Caf\xC3\xA9/data.sav", {'U', 'N', 'I'}, false},
+            {"/zero.bin", {}, false},
+        };
+        const std::string fp = ComputeSaveFingerprint(entries);
+        CHECK(fp == "c2f15029c423dfa11ff6d07e5b69dd0b53909c30bf7b24b9217824fae11c28dc");
+        CHECK(ComputeSaveTreeBytes(entries) == 10u);
+
+        const std::string bRoot = "/tmp/aura_p108_budget_test";
+        swap_detail::RemoveDirRecursive(bRoot);
+        MockSaveSwapHost bHost;
+        const uint64_t tid = 0x000400000011C400ULL;
+        bHost.liveFiles = {{"/big.bin", std::vector<uint8_t>(2048, 0x5A)}};
+        auto rBudget = Swap3dsSaveProfile(bRoot, bHost, tid, 1, "owner001", "alice002", "20261215", 0, 1024u);
+        CHECK(rBudget.outcome == SwapOutcome::StepFailed);
+        CHECK(bHost.commitCalls == 0);
+        CHECK(bHost.secureDeleteCalls == 0);
+        CHECK(!aura_fs_file_exists(SwapJournalFile(bRoot).c_str()));
+        swap_detail::RemoveDirRecursive(bRoot);
+    }
+
+    // 2. P2-01 + P2-02: Peek/Ack launch state, sessionId, idempotent playtime, >32 KiB preservation & shared favorites
+    {
+        AuraLaunchState st{};
+        std::snprintf(st.uid8, sizeof(st.uid8), "alice002");
+        std::snprintf(st.romPath, sizeof(st.romPath), "/roms/nds/Mario Kart DS.nds");
+        std::snprintf(st.gameCode, sizeof(st.gameCode), "AMCE");
+        std::snprintf(st.savePath, sizeof(st.savePath), "/_aura/p/alice002/nds/AMCE.sav");
+        std::snprintf(st.loaderId, sizeof(st.loaderId), "rasalopa");
+        std::snprintf(st.sessionId, sizeof(st.sessionId), "sess_1797_amce_01");
+        st.launchedAtUtc = 1797337000ULL;
+
+        const std::string lp = "/tmp/aura_p201_launch.json";
+        std::remove(lp.c_str());
+        CHECK(aura_save_launch_state_atomic(lp.c_str(), &st));
+
+        AuraLaunchState peeked{};
+        CHECK(aura_peek_launch_state(lp.c_str(), &peeked));
+        CHECK(std::string(peeked.sessionId) == "sess_1797_amce_01");
+        CHECK(aura_fs_file_exists(lp.c_str()));  // Peek does NOT unlink before durable credit!
+        CHECK(aura_ack_launch_state(lp.c_str()));
+        CHECK(!aura_fs_file_exists(lp.c_str()));
+
+        // Shared favorites parses BOTH legacy bare array AND canonical object
+        std::vector<std::string> favKeys;
+        CHECK(ParseProfileFavoritesJson("[\"/roms/nds/A.nds\", \"000400000011C400\", \"/roms/nds/A.nds\"]", favKeys));
+        CHECK(favKeys.size() == 2);
+        std::string canonFav = SerializeProfileFavoritesJson("alice002", favKeys);
+        std::vector<std::string> roundFav;
+        CHECK(ParseProfileFavoritesJson(canonFav, roundFav));
+        CHECK(roundFav == favKeys);
+        CHECK(!ParseProfileFavoritesJson("{\"schemaVersion\":1}", roundFav));
+
+        // Legacy playtime > 32 KiB preserves all entries without truncation + idempotent session replay
+        std::string largeTxt;
+        for (int i = 0; i < 4500; ++i) {
+            largeTxt += "G" + std::to_string(1000 + i) + "=12\n";
+        }
+        CHECK(largeTxt.size() > 36 * 1024);
+        ProfilePlaytimeDoc ptDoc;
+        CHECK(ParseLegacyPlaytimeTxt(largeTxt, "alice002", ptDoc));
+        CHECK(ptDoc.entries.size() == 4500);
+        CHECK(CreditPlaytimeSessionIdempotent(ptDoc, "AMCE", 15, peeked.sessionId));
+        CHECK(!CreditPlaytimeSessionIdempotent(ptDoc, "AMCE", 15, peeked.sessionId));  // Replay ignored!
+        CHECK(LookupPlaytimeMinutes(ptDoc, "AMCE") == 15);
+        CHECK(LookupPlaytimeMinutes(ptDoc, "G5499") == 12);
+
+        ProfilePlaytimeDoc roundPt;
+        CHECK(ParseProfilePlaytimeJson(SerializeProfilePlaytimeJson(ptDoc), roundPt));
+        CHECK(roundPt.entries.size() == 4501);
+        CHECK(!CreditPlaytimeSessionIdempotent(roundPt, "AMCE", 15, peeked.sessionId));
+    }
+
+    // 3. P2-11 + schema parity: check hotkey_validation_vectors.json & push_v2_header.schema.json
+    {
+        std::string hkJson = swap_detail::ReadTextFile("schemas/golden/hotkey_validation_vectors.json");
+        if (hkJson.empty()) hkJson = swap_detail::ReadTextFile("aura-core/schemas/golden/hotkey_validation_vectors.json");
+        CHECK(!hkJson.empty());
+
+        struct HotkeyVec {
+            uint16_t qr, igm, rts;
+            bool expected;
+        };
+        const HotkeyVec kVecs[] = {
+            {2944, 1792, 897, true},
+            {4097, 0, 0, false},
+            {1, 0, 0, false},
+            {780, 0, 0, false},
+            {2944, 0, 780, false},
+            {897, 0, 0, false},
+            {2944, 898, 0, false},
+            {2944, 2944, 0, false},
+            {2944, 1792, 1792, false},
+            {2944, 0, 0, true},
+        };
+        for (const auto& v : kVecs) {
+            CHECK(hkJson.find(std::to_string(v.qr)) != std::string::npos);
+            char err[128]{};
+            CHECK(aura_validate_hotkey_set(v.qr, v.igm, v.rts, err, sizeof(err)) == v.expected);
+        }
+
+        std::string pushSchema = swap_detail::ReadTextFile("schemas/push_v2_header.schema.json");
+        if (pushSchema.empty()) pushSchema = swap_detail::ReadTextFile("aura-core/schemas/push_v2_header.schema.json");
+        CHECK(pushSchema.find("\"maximum\": 6") != std::string::npos);
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1345,6 +1463,7 @@ int main() {
     TestWave2SnapshotRecoveryAndIdentity();
     TestWave3OwnershipManifestConstraintsAndSessionSecurity();
     TestWave4TrackBIdentityLoaderTxAndBounds();
+    TestWave5TrackCContractsAndGoldenVectors();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

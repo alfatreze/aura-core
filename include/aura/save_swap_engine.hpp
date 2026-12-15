@@ -363,13 +363,29 @@ inline std::string FormatTitleId16Hex(uint64_t titleId) {
     return std::string(buf);
 }
 
-inline std::string ComputeSaveFingerprint(std::vector<SaveFileEntry> files) {
-    std::sort(files.begin(), files.end(), [](const SaveFileEntry& a, const SaveFileEntry& b) {
-        if (a.relPath != b.relPath) return a.relPath < b.relPath;
-        return static_cast<int>(a.isDir) < static_cast<int>(b.isDir);
+inline uint64_t ComputeSaveTreeBytes(const std::vector<SaveFileEntry>& files) {
+    uint64_t total = 0;
+    for (const auto& f : files) {
+        if (!f.isDir) {
+            total += static_cast<uint64_t>(f.data.size());
+        }
+    }
+    return total;
+}
+
+inline std::string ComputeSaveFingerprint(const std::vector<SaveFileEntry>& files) {
+    std::vector<const SaveFileEntry*> ordered;
+    ordered.reserve(files.size());
+    for (const auto& f : files) {
+        ordered.push_back(&f);
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const SaveFileEntry* a, const SaveFileEntry* b) {
+        if (a->relPath != b->relPath) return a->relPath < b->relPath;
+        return static_cast<int>(a->isDir) < static_cast<int>(b->isDir);
     });
     swap_detail::Sha256 sha;
-    for (const auto& f : files) {
+    for (const SaveFileEntry* fp : ordered) {
+        const auto& f = *fp;
         if (f.isDir) {
             const uint8_t tag = 'D';
             sha.Update(&tag, 1);
@@ -1454,6 +1470,7 @@ inline bool RecoverInterruptedSwap(const std::string& sdRoot, ISaveSwapHost& hos
 
 /// @brief Executes the mandatory 6-step crash-safe Checkpoint-grade 3DS User SaveData swap.
 /// @param testFailAtStep Optional test hook (1..6) simulating crash/power loss at the given step.
+/// @param maxSaveTreeBytes Maximum permitted save tree payload bytes (P1-08 Old 3DS heap budget).
 inline SwapResult Swap3dsSaveProfile(
     const std::string& sdRoot,
     ISaveSwapHost& host,
@@ -1462,7 +1479,8 @@ inline SwapResult Swap3dsSaveProfile(
     const std::string& fromUidRaw,
     const std::string& toUidRaw,
     const std::string& quarantineStamp = "20261215_000000",
-    int testFailAtStep = 0) {
+    int testFailAtStep = 0,
+    uint64_t maxSaveTreeBytes = 12ULL * 1024ULL * 1024ULL) {
 
     SwapResult res;
     res.titleIdHex = FormatTitleId16Hex(titleId);
@@ -1531,6 +1549,11 @@ inline SwapResult Swap3dsSaveProfile(
         res.outcome = SwapOutcome::IneligibleTitle;
         return res;
     }
+    if (maxSaveTreeBytes > 0 && ComputeSaveTreeBytes(liveFiles) > maxSaveTreeBytes) {
+        res.outcome = SwapOutcome::StepFailed;
+        res.error = "Live save tree exceeds hardware RAM budget before rotation";
+        return res;
+    }
     res.liveSha256Before = ComputeSaveFingerprint(liveFiles);
 
     for (const auto& rec : owners) {
@@ -1553,15 +1576,25 @@ inline SwapResult Swap3dsSaveProfile(
         return res;
     }
 
-    // P0-01: Strictly load and validate incoming B BEFORE any rotation, journal commit, or live clear!
-    std::vector<SaveFileEntry> incomingFiles;
-    std::string incomingLoadErr;
-    ProfileSnapshotState inState = LoadProfileSnapshotStrict(
-        sdRoot, res.incomingUid, res.titleIdHex, incomingFiles, res.incomingSha256After, incomingLoadErr);
-    if (inState == ProfileSnapshotState::UnreadableOrCorrupt) {
-        res.outcome = SwapOutcome::CorruptIncomingSnapshot;
-        res.error = incomingLoadErr.empty() ? "Incoming save snapshot is incomplete or unreadable" : incomingLoadErr;
-        return res;
+    // P0-01 + P1-08: Validate incoming B in a tight inner scope BEFORE any rotation or journal commit,
+    // releasing incomingFiles immediately so liveFiles + incomingFiles do not double RAM usage.
+    uint32_t incomingFileCount = 0;
+    {
+        std::vector<SaveFileEntry> incomingFiles;
+        std::string incomingLoadErr;
+        ProfileSnapshotState inState = LoadProfileSnapshotStrict(
+            sdRoot, res.incomingUid, res.titleIdHex, incomingFiles, res.incomingSha256After, incomingLoadErr);
+        if (inState == ProfileSnapshotState::UnreadableOrCorrupt) {
+            res.outcome = SwapOutcome::CorruptIncomingSnapshot;
+            res.error = incomingLoadErr.empty() ? "Incoming save snapshot is incomplete or unreadable" : incomingLoadErr;
+            return res;
+        }
+        if (maxSaveTreeBytes > 0 && ComputeSaveTreeBytes(incomingFiles) > maxSaveTreeBytes) {
+            res.outcome = SwapOutcome::StepFailed;
+            res.error = "Incoming save snapshot exceeds hardware RAM budget before rotation";
+            return res;
+        }
+        incomingFileCount = static_cast<uint32_t>(incomingFiles.size());
     }
 
     const std::string jPath = SwapJournalFile(sdRoot);
@@ -1576,7 +1609,7 @@ inline SwapResult Swap3dsSaveProfile(
     journal.toUid = res.incomingUid;
     journal.outgoingSha256 = res.liveSha256Before;
     journal.incomingSha256 = res.incomingSha256After;
-    journal.fileCount = static_cast<uint32_t>(incomingFiles.size());
+    journal.fileCount = incomingFileCount;
     if (!WriteSwapJournal(jPath, journal)) {
         res.outcome = SwapOutcome::StepFailed;
         res.error = "Failed writing initial PREPARING journal";
@@ -1592,6 +1625,9 @@ inline SwapResult Swap3dsSaveProfile(
     if (!WriteSnapshotWithManifestAtomic(outDir, outMeta, res.titleIdHex, liveFiles, res.liveSha256Before, res.error)) {
         return res;
     }
+    // P1-08: Release liveFiles buffer before loading & committing incomingFiles.
+    liveFiles.clear();
+    liveFiles.shrink_to_fit();
 
     journal.phase = "STAGED_A";
     if (!WriteSwapJournal(jPath, journal)) {
@@ -1618,23 +1654,37 @@ inline SwapResult Swap3dsSaveProfile(
         return res;
     }
 
-    // Step 4: Atomic Restore, Single Commit & Re-Export Live Verification
+    // Step 4: Atomic Restore, Single Commit & Re-Export Live Verification (sequential scopes keep peak RAM ~1x)
     bool dupStill = false;
     if (!host.CheckTitleEligibleAndDuplicateData(titleId, mediaType, dupStill, res.error) || !dupStill) {
         res.outcome = SwapOutcome::DuplicateDataUnsupported;
         return res;
     }
-    if (!host.WriteAndCommitLiveSaveFiles(titleId, mediaType, incomingFiles, res.error)) {
-        res.outcome = SwapOutcome::StepFailed;
-        return res;
+    {
+        std::vector<SaveFileEntry> incomingFiles;
+        std::string reloadSha;
+        std::string reloadErr;
+        ProfileSnapshotState reloadState = LoadProfileSnapshotStrict(
+            sdRoot, res.incomingUid, res.titleIdHex, incomingFiles, reloadSha, reloadErr);
+        if (reloadState == ProfileSnapshotState::UnreadableOrCorrupt || reloadSha != res.incomingSha256After) {
+            res.outcome = SwapOutcome::CorruptIncomingSnapshot;
+            res.error = reloadErr.empty() ? "Incoming save snapshot changed or corrupted before commit" : reloadErr;
+            return res;
+        }
+        if (!host.WriteAndCommitLiveSaveFiles(titleId, mediaType, incomingFiles, res.error)) {
+            res.outcome = SwapOutcome::StepFailed;
+            return res;
+        }
     }
-    std::vector<SaveFileEntry> reexportedLive;
-    std::string verifyErr;
-    if (!host.ExportLiveSaveFiles(titleId, mediaType, reexportedLive, verifyErr) ||
-        ComputeSaveFingerprint(reexportedLive) != res.incomingSha256After) {
-        res.outcome = SwapOutcome::StepFailed;
-        res.error = "Live archive readback verification failed after commit";
-        return res;
+    {
+        std::vector<SaveFileEntry> reexportedLive;
+        std::string verifyErr;
+        if (!host.ExportLiveSaveFiles(titleId, mediaType, reexportedLive, verifyErr) ||
+            ComputeSaveFingerprint(reexportedLive) != res.incomingSha256After) {
+            res.outcome = SwapOutcome::StepFailed;
+            res.error = "Live archive readback verification failed after commit";
+            return res;
+        }
     }
 
     journal.phase = "COMMITTED_B";
