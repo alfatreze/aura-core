@@ -10,6 +10,7 @@
 #include "aura/metadata.hpp"
 #include "aura/nds_banner.hpp"
 #include "aura/physics.hpp"
+#include "aura/profiles.hpp"
 #include "aura/schema_contract.hpp"
 #include "aura/shelves.hpp"
 #include "aura/theme.hpp"
@@ -505,6 +506,57 @@ void TestPhase1LoaderContractLaunchStateAndHotkeys() {
     ++gPassed;
 }
 
+void TestPhase2MultiUserProfilesContract() {
+    using namespace aura;
+
+    CHECK(std::string(ProfilePaths::ManifestPath()) == "/_aura/profiles/profiles.json");
+    CHECK(ProfilePaths::NdsSavesDir("alice002") == "/_aura/p/alice002/nds");
+    CHECK(ProfilePaths::Ctr3dsSavesDir("alice002") == "/_aura/p/alice002/3ds");
+    CHECK(SanitizeProfileUid8("Al!ce 2026!!") == "alce2026");
+
+    std::string gen = GenerateProfileUid8("Abel's Kid!", 42u);
+    CHECK(gen.size() == 8 && SanitizeProfileUid8(gen) == gen);
+
+    CHECK(IsValidKidLockPin(""));
+    CHECK(IsValidKidLockPin("UDLR"));
+    CHECK(!IsValidKidLockPin("1234"));
+    CHECK(!IsValidKidLockPin("UDL"));
+
+    UserProfile owner = DefaultOwnerProfile();
+    UserProfile alice;
+    alice.uid8 = "alice002";
+    alice.displayName = "Alice";
+    alice.avatarId = 3;
+    alice.accentColor = ProfileAvatarPresetColor(3);
+    alice.pinCombo = "ABXY";
+    alice.themeId = "sakura-light";
+    alice.backdropFxId = "silk-wave";
+    alice.languageOverride = 2;
+    alice.exitComboKeys = AURA_KEY_L | AURA_KEY_R | AURA_KEY_Y;
+    alice.isOwner = false;
+
+    CHECK(VerifyKidLockPin(alice, "abxy"));
+    CHECK(!VerifyKidLockPin(alice, "UDLR"));
+
+    ProfilesManifest man;
+    man.activeUid = "alice002";
+    man.showBootPicker = true;
+    man.profiles = {owner, alice};
+
+    std::string raw = SerializeProfilesManifestJson(man);
+    ProfilesManifest parsed;
+    CHECK(ParseProfilesManifestJson(raw, parsed));
+    CHECK(parsed.activeUid == "alice002");
+    CHECK(parsed.profiles.size() == 2);
+    CHECK(parsed.profiles[0].isOwner && !parsed.profiles[1].isOwner);
+    CHECK(parsed.profiles[1].themeId == "sakura-light");
+    CHECK(parsed.profiles[1].backdropFxId == "silk-wave");
+    CHECK(parsed.profiles[1].languageOverride == 2);
+    CHECK(IsSharedSaveNoticeRequired(true, false, false, false));
+    CHECK(!IsSharedSaveNoticeRequired(false, false, false, false));
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -518,6 +570,7 @@ int main() {
     TestBackdropFxParsingClampingAndFallbacks();
     TestPhase0AtomicFsAndSaveResolver();
     TestPhase1LoaderContractLaunchStateAndHotkeys();
+    TestPhase2MultiUserProfilesContract();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
