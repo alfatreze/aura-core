@@ -140,10 +140,11 @@ inline bool SkipJsonValue(std::string_view s, size_t& pos) {
         }
         return depth == 0;
     }
+    size_t startPos = pos;
     while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' && !std::isspace(static_cast<unsigned char>(s[pos]))) {
         ++pos;
     }
-    return true;
+    return pos > startPos;
 }
 
 }  // namespace detail

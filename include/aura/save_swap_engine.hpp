@@ -188,17 +188,31 @@ inline bool IsIgnoredHostMetadataName(const char* name) {
            std::strcmp(name, ".fseventsd") == 0;
 }
 
-inline std::string ReadTextFile(const std::string& path) {
+inline bool ReadTextFileStrict(const std::string& path, std::string& out, size_t maxBytes = 128u * 1024u) {
+    out.clear();
     FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return {};
-    std::string out;
+    if (!f) return false;
     char buf[1024];
     size_t n = 0;
     while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (out.size() + n > maxBytes) {
+            std::fclose(f);
+            out.clear();
+            return false;
+        }
         out.append(buf, n);
-        if (out.size() >= 128u * 1024u) break;
     }
-    std::fclose(f);
+    bool ioErr = std::ferror(f) != 0;
+    if (std::fclose(f) != 0 || ioErr) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+inline std::string ReadTextFile(const std::string& path) {
+    std::string out;
+    if (!ReadTextFileStrict(path, out)) return {};
     return out;
 }
 
@@ -621,54 +635,77 @@ inline bool ParseSnapshotManifest(const std::string& json, SaveSnapshotManifest&
     return true;
 }
 
-inline std::vector<ActiveSaveOwnerRecord> ParseActiveSaveOwners(const std::string& json) {
-    std::vector<ActiveSaveOwnerRecord> out;
+inline bool ParseActiveSaveOwnersStrict(const std::string& json, std::vector<ActiveSaveOwnerRecord>& out) {
+    out.clear();
     size_t pos = detail::SkipWs(json, 0);
-    if (pos >= json.size() || json[pos] != '{') return out;
+    if (pos >= json.size() || json[pos] != '{') return false;
     ++pos;
+    bool sawClose = false;
     while (pos < json.size()) {
         pos = detail::SkipWs(json, pos);
-        if (pos >= json.size() || json[pos] == '}') break;
+        if (pos >= json.size()) return false;
+        if (json[pos] == '}') { ++pos; sawClose = true; break; }
         if (json[pos] == ',') { ++pos; continue; }
+        const size_t outerBefore = pos;
         std::string key;
-        if (!detail::ParseJsonString(json, pos, key)) break;
+        if (!detail::ParseJsonString(json, pos, key)) return false;
         pos = detail::SkipWs(json, pos);
-        if (pos >= json.size() || json[pos] != ':') break;
+        if (pos >= json.size() || json[pos] != ':') return false;
         ++pos;
         if (key == "titles") {
             pos = detail::SkipWs(json, pos);
-            if (pos >= json.size() || json[pos] != '[') break;
+            if (pos >= json.size() || json[pos] != '[') return false;
             ++pos;
             while (pos < json.size()) {
                 pos = detail::SkipWs(json, pos);
-                if (pos >= json.size() || json[pos] == ']') { ++pos; break; }
+                if (pos >= json.size()) return false;
+                if (json[pos] == ']') { ++pos; break; }
                 if (json[pos] == ',') { ++pos; continue; }
-                if (json[pos] != '{') { detail::SkipJsonValue(json, pos); continue; }
+                const size_t arrBefore = pos;
+                if (json[pos] != '{') {
+                    if (!detail::SkipJsonValue(json, pos) || pos <= arrBefore) return false;
+                    continue;
+                }
                 ++pos;
                 ActiveSaveOwnerRecord rec;
                 while (pos < json.size()) {
                     pos = detail::SkipWs(json, pos);
-                    if (pos >= json.size()) break;
+                    if (pos >= json.size()) return false;
                     if (json[pos] == '}') { ++pos; break; }
                     if (json[pos] == ',') { ++pos; continue; }
+                    const size_t recBefore = pos;
                     std::string rk;
-                    if (!detail::ParseJsonString(json, pos, rk)) break;
+                    if (!detail::ParseJsonString(json, pos, rk)) return false;
                     pos = detail::SkipWs(json, pos);
-                    if (pos >= json.size() || json[pos] != ':') break;
+                    if (pos >= json.size() || json[pos] != ':') return false;
                     ++pos;
                     std::string rv;
-                    if (!detail::ParseJsonString(json, pos, rv)) break;
+                    if (!detail::ParseJsonString(json, pos, rv)) return false;
                     if (rk == "titleIdHex") rec.titleIdHex = swap_detail::ToUpperAscii(rv);
                     else if (rk == "ownerUid") rec.ownerUid = SanitizeProfileUid8(rv);
                     else if (rk == "sha256" || rk == "sha256Hex") rec.sha256Hex = swap_detail::ToLowerAscii(rv);
+                    if (pos <= recBefore) return false;
                 }
-                if (swap_detail::IsCanonicalHexN(rec.titleIdHex, 16) && !rec.ownerUid.empty()) {
-                    out.push_back(std::move(rec));
+                if (!swap_detail::IsCanonicalHexN(rec.titleIdHex, 16) || rec.ownerUid.empty()) {
+                    return false;
                 }
+                out.push_back(std::move(rec));
+                if (pos <= arrBefore) return false;
             }
         } else {
-            detail::SkipJsonValue(json, pos);
+            if (!detail::SkipJsonValue(json, pos)) return false;
         }
+        if (pos <= outerBefore) return false;
+    }
+    if (!sawClose) return false;
+    pos = detail::SkipWs(json, pos);
+    return pos == json.size();
+}
+
+inline std::vector<ActiveSaveOwnerRecord> ParseActiveSaveOwners(const std::string& json) {
+    std::vector<ActiveSaveOwnerRecord> out;
+    if (!ParseActiveSaveOwnersStrict(json, out)) {
+        out.clear();
     }
     return out;
 }
@@ -986,31 +1023,102 @@ inline ProfileSnapshotState LoadProfileSnapshotStrict(
     return ProfileSnapshotState::Valid;
 }
 
-/// @brief Records that an installed SD 3DS title was launched from Aura under uid8.
-inline bool RecordAuraCtrLaunchSession(const std::string& sdRoot, uint64_t titleId, const std::string& uidRaw) {
+/// @brief Records that an installed SD 3DS title launch was prepared (or armed) under uid8.
+inline bool RecordAuraCtrLaunchSession(
+    const std::string& sdRoot,
+    uint64_t titleId,
+    const std::string& uidRaw,
+    const std::string& previousSha256,
+    uint64_t launchedAtUtc,
+    bool armed) {
     if (titleId == 0) return false;
     const std::string uid8 = SanitizeProfileUid8(uidRaw);
     const std::string tidHex = FormatTitleId16Hex(titleId);
+    const std::string prevHex = swap_detail::IsCanonicalHexN(previousSha256, 64)
+        ? swap_detail::ToLowerAscii(previousSha256)
+        : std::string();
     if (!swap_detail::EnsureDirTree(sdRoot + "/_aura/profiles")) return false;
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "{\"titleId\":\"%s\",\"uid\":\"%s\",\"mediaType\":1}\n",
-                  tidHex.c_str(), uid8.c_str());
-    return aura_atomic_write_bytes(CtrLaunchSessionFile(sdRoot).c_str(), buf, std::strlen(buf));
+    char buf[512];
+    int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\"schemaVersion\":2,\"titleId\":\"%s\",\"uid\":\"%s\",\"mediaType\":1,"
+        "\"previousSha256\":\"%s\",\"launchedAtUtc\":%llu,\"armed\":%s}\n",
+        tidHex.c_str(),
+        uid8.c_str(),
+        prevHex.c_str(),
+        static_cast<unsigned long long>(launchedAtUtc),
+        armed ? "true" : "false");
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return false;
+    return aura_atomic_write_bytes(CtrLaunchSessionFile(sdRoot).c_str(), buf, static_cast<size_t>(n));
 }
 
-/// @brief On Aura boot, trusts live save changes made during an Aura-launched 3DS play session.
+inline bool RecordAuraCtrLaunchSession(const std::string& sdRoot, uint64_t titleId, const std::string& uidRaw) {
+    return RecordAuraCtrLaunchSession(sdRoot, titleId, uidRaw, "", 0, true);
+}
+
+inline bool ArmAuraCtrLaunchSession(const std::string& sdRoot, uint64_t titleId) {
+    const std::string sPath = CtrLaunchSessionFile(sdRoot);
+    std::string raw;
+    if (!swap_detail::ReadTextFileStrict(sPath, raw) || raw.empty()) return false;
+    std::string tidHex;
+    std::string uid8;
+    std::string prevSha;
+    int64_t launchedAt = 0;
+    size_t pos = detail::SkipWs(raw, 0);
+    if (pos >= raw.size() || raw[pos] != '{') return false;
+    ++pos;
+    while (pos < raw.size()) {
+        pos = detail::SkipWs(raw, pos);
+        if (pos >= raw.size() || raw[pos] == '}') break;
+        if (raw[pos] == ',') { ++pos; continue; }
+        std::string k;
+        if (!detail::ParseJsonString(raw, pos, k)) return false;
+        pos = detail::SkipWs(raw, pos);
+        if (pos >= raw.size() || raw[pos] != ':') return false;
+        ++pos;
+        pos = detail::SkipWs(raw, pos);
+        if (pos < raw.size() && raw[pos] == '"') {
+            std::string val;
+            if (!detail::ParseJsonString(raw, pos, val)) return false;
+            if (k == "titleId") tidHex = val;
+            else if (k == "uid") uid8 = val;
+            else if (k == "previousSha256") prevSha = val;
+        } else if (k == "launchedAtUtc") {
+            while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+                launchedAt = launchedAt * 10 + (raw[pos] - '0');
+                ++pos;
+            }
+        } else {
+            if (!detail::SkipJsonValue(raw, pos)) return false;
+        }
+    }
+    uint64_t parsedTid = 0;
+    if (!swap_detail::ParseHex16Strict(tidHex, parsedTid) || parsedTid != titleId) return false;
+    return RecordAuraCtrLaunchSession(sdRoot, titleId, uid8, prevSha, static_cast<uint64_t>(launchedAt), true);
+}
+
+inline void ClearAuraCtrLaunchSession(const std::string& sdRoot) {
+    const std::string sPath = CtrLaunchSessionFile(sdRoot);
+    std::remove(sPath.c_str());
+    std::remove((sPath + ".bak").c_str());
+    std::remove((sPath + ".part").c_str());
+}
+
+/// @brief On Aura boot, trusts live save changes ONLY from an armed, owner-consistent Aura launch session.
 inline bool ConsumeAndTrustPendingCtrLaunchSession(const std::string& sdRoot, ISaveSwapHost& host) {
     const std::string sPath = CtrLaunchSessionFile(sdRoot);
     if (aura_recover_atomic_file_validated(sPath.c_str(), aura_validate_json_object_file, nullptr) ==
         AURA_RECOVER_BLOCKED_CORRUPT) {
+        std::remove(sPath.c_str());
         return false;
     }
-    const std::string raw = swap_detail::ReadTextFile(sPath);
-    if (raw.empty()) return false;
+    std::string raw;
+    if (!swap_detail::ReadTextFileStrict(sPath, raw) || raw.empty()) return false;
 
     std::string tidHex;
     std::string uid8;
+    std::string previousSha;
+    bool armed = false;
     size_t pos = detail::SkipWs(raw, 0);
     if (pos < raw.size() && raw[pos] == '{') {
         ++pos;
@@ -1018,23 +1126,37 @@ inline bool ConsumeAndTrustPendingCtrLaunchSession(const std::string& sdRoot, IS
             pos = detail::SkipWs(raw, pos);
             if (pos >= raw.size() || raw[pos] == '}') break;
             if (raw[pos] == ',') { ++pos; continue; }
+            const size_t beforePos = pos;
             std::string k;
             if (!detail::ParseJsonString(raw, pos, k)) break;
             pos = detail::SkipWs(raw, pos);
             if (pos >= raw.size() || raw[pos] != ':') break;
             ++pos;
             pos = detail::SkipWs(raw, pos);
-            std::string val;
-            if (pos < raw.size() && raw[pos] == '"' && detail::ParseJsonString(raw, pos, val)) {
+            if (pos < raw.size() && raw[pos] == '"') {
+                std::string val;
+                if (!detail::ParseJsonString(raw, pos, val)) break;
                 if (k == "titleId") tidHex = val;
                 else if (k == "uid") uid8 = val;
+                else if (k == "previousSha256") previousSha = swap_detail::ToLowerAscii(val);
+            } else if (k == "armed") {
+                if (raw.compare(pos, 4, "true") == 0) { armed = true; pos += 4; }
+                else if (raw.compare(pos, 5, "false") == 0) { armed = false; pos += 5; }
+                else break;
             } else {
-                detail::SkipJsonValue(raw, pos);
+                if (!detail::SkipJsonValue(raw, pos)) break;
             }
+            if (pos <= beforePos) break;
         }
     }
     uid8 = SanitizeProfileUid8(uid8);
     std::remove(sPath.c_str());
+
+    if (!armed) {
+        // Unarmed session means transition never occurred (e.g., failed jump); do NOT trust external modifications!
+        return false;
+    }
+
     uint64_t titleId = 0;
     if (!swap_detail::ParseHex16Strict(tidHex, titleId) || uid8.empty()) return false;
     tidHex = FormatTitleId16Hex(titleId);
@@ -1051,11 +1173,19 @@ inline bool ConsumeAndTrustPendingCtrLaunchSession(const std::string& sdRoot, IS
         AURA_RECOVER_BLOCKED_CORRUPT) {
         return false;
     }
-    auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
+    std::vector<ActiveSaveOwnerRecord> owners;
+    const std::string ownersRaw = swap_detail::ReadTextFile(ownersPath);
+    if (!ownersRaw.empty() && !ParseActiveSaveOwnersStrict(ownersRaw, owners)) {
+        return false;
+    }
     bool found = false;
     for (auto& r : owners) {
         if (r.titleIdHex == tidHex) {
             if (r.ownerUid != uid8) return false;
+            if (!previousSha.empty() && !r.sha256Hex.empty() && r.sha256Hex != previousSha) {
+                // Provenance ambiguous: live owner/digest drifted outside the prepared launch session.
+                return false;
+            }
             r.sha256Hex = sha;
             found = true;
             break;
@@ -1581,14 +1711,19 @@ inline SwapResult Swap3dsSaveProfile(
     return res;
 }
 
-/// @brief Explicitly assigns a quarantined HOME Menu save directory to the chosen profile.
-inline bool ResolveQuarantinedSave(
+/// @brief Explicitly assigns a quarantined HOME Menu save directory to the chosen profile with archive preservation, verification & live check.
+inline bool ResolveQuarantinedSaveEx(
     const std::string& sdRoot,
+    ISaveSwapHost* hostOrNull,
     const std::string& quarantineDir,
     uint64_t titleId,
     const std::string& assignedUidRaw,
-    std::string& outError) {
+    bool keepPreviousArchive,
+    bool allowEmpty,
+    std::string& outError,
+    std::string* outArchivedPrevDir = nullptr) {
 
+    if (outArchivedPrevDir) outArchivedPrevDir->clear();
     if (!swap_detail::DirExists(quarantineDir)) {
         outError = "Quarantine folder not found";
         return false;
@@ -1599,15 +1734,55 @@ inline bool ResolveQuarantinedSave(
         outError = collectErr.empty() ? "Failed reading quarantine folder" : collectErr;
         return false;
     }
-    if (qFiles.empty()) {
+    if (qFiles.empty() && !allowEmpty) {
         outError = "Quarantine folder contains no save files";
         return false;
     }
+
     const std::string uid8 = SanitizeProfileUid8(assignedUidRaw);
     const std::string tidHex = FormatTitleId16Hex(titleId);
     const std::string destDir = Profile3dsTitleSaveDir(sdRoot, uid8, tidHex);
     const std::string destMeta = Profile3dsTitleMetaFile(sdRoot, uid8, tidHex);
     const std::string sha = ComputeSaveFingerprint(qFiles);
+
+    if (hostOrNull != nullptr) {
+        bool dup = false;
+        std::string eligErr;
+        if (!hostOrNull->CheckTitleEligibleAndDuplicateData(titleId, 1, dup, eligErr) || !dup) {
+            outError = eligErr.empty() ? "Target title ineligible during quarantine resolution" : eligErr;
+            return false;
+        }
+        std::vector<SaveFileEntry> liveFiles;
+        if (!hostOrNull->ExportLiveSaveFiles(titleId, 1, liveFiles, eligErr)) {
+            outError = eligErr.empty() ? "Failed verifying live save during quarantine resolution" : eligErr;
+            return false;
+        }
+        if (ComputeSaveFingerprint(liveFiles) != sha) {
+            outError = "Live save changed again since quarantine — keeping quarantine for safety";
+            return false;
+        }
+    }
+
+    // Preserve previous destination snapshot (if any) before replacing!
+    if (keepPreviousArchive && swap_detail::DirExists(destDir)) {
+        std::string prevBase = destDir + "_prev";
+        std::string archivedDir = prevBase;
+        for (int n = 1; swap_detail::DirExists(archivedDir) && n <= 32; ++n) {
+            archivedDir = prevBase + "_" + std::to_string(n);
+        }
+        std::vector<SaveFileEntry> prevFiles;
+        std::string prevErr;
+        if (CollectSdSaveTree(destDir, "", prevFiles, &prevErr)) {
+            const std::string prevSha = ComputeSaveFingerprint(prevFiles);
+            if (!WriteSnapshotWithManifestAtomic(archivedDir, archivedDir + ".meta.json", tidHex, prevFiles, prevSha, outError)) {
+                return false;
+            }
+            swap_detail::RemoveDirRecursive(archivedDir + ".bak");
+            std::remove((archivedDir + ".bak.meta.json").c_str());
+            if (outArchivedPrevDir) *outArchivedPrevDir = archivedDir;
+        }
+    }
+
     if (!WriteSnapshotWithManifestAtomic(destDir, destMeta, tidHex, qFiles, sha, outError)) {
         return false;
     }
@@ -1618,7 +1793,12 @@ inline bool ResolveQuarantinedSave(
         outError = "active_save_owner.json is corrupt";
         return false;
     }
-    auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ownersPath));
+    std::vector<ActiveSaveOwnerRecord> owners;
+    const std::string ownersRaw = swap_detail::ReadTextFile(ownersPath);
+    if (!ownersRaw.empty() && !ParseActiveSaveOwnersStrict(ownersRaw, owners)) {
+        outError = "active_save_owner.json parse failed";
+        return false;
+    }
     bool found = false;
     for (auto& r : owners) {
         if (r.titleIdHex == tidHex) {
@@ -1634,10 +1814,39 @@ inline bool ResolveQuarantinedSave(
         return false;
     }
 
+    // Reopen & verify owner record BEFORE retiring .bak and quarantine!
+    std::vector<ActiveSaveOwnerRecord> readback;
+    if (!ParseActiveSaveOwnersStrict(swap_detail::ReadTextFile(ownersPath), readback)) {
+        outError = "Failed verifying active_save_owner.json readback";
+        return false;
+    }
+    bool verifiedOwner = false;
+    for (const auto& r : readback) {
+        if (r.titleIdHex == tidHex && r.ownerUid == uid8 && r.sha256Hex == sha) {
+            verifiedOwner = true;
+            break;
+        }
+    }
+    if (!verifiedOwner) {
+        outError = "Owner manifest verification mismatch after quarantine assign";
+        return false;
+    }
+
     swap_detail::RemoveDirRecursive(destDir + ".bak");
     std::remove((destDir + ".bak.meta.json").c_str());
     swap_detail::RemoveDirRecursive(quarantineDir);
     return true;
+}
+
+/// @brief Backwards-compatible wrapper for ResolveQuarantinedSaveEx.
+inline bool ResolveQuarantinedSave(
+    const std::string& sdRoot,
+    const std::string& quarantineDir,
+    uint64_t titleId,
+    const std::string& assignedUidRaw,
+    std::string& outError) {
+    return ResolveQuarantinedSaveEx(
+        sdRoot, nullptr, quarantineDir, titleId, assignedUidRaw, true, true, outError, nullptr);
 }
 
 }  // namespace aura

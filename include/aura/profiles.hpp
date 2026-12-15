@@ -157,17 +157,75 @@ inline UserProfile DefaultOwnerProfile() {
     return p;
 }
 
+enum class ManifestLoadStatus : uint8_t {
+    Loaded = 0,
+    Missing,
+    CorruptOrUnsupported,
+};
+
+inline std::string TruncateUtf8Bytes(std::string_view s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return std::string(s);
+    size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return std::string(s.substr(0, cut));
+}
+
+inline std::string EscapeJsonString(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20u || c == 0x7Fu) {
+            out += "\\u00";
+            out.push_back(kHex[(c >> 4) & 0xFu]);
+            out.push_back(kHex[c & 0xFu]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+inline std::string SanitizeThemeOrFxId(std::string_view s, const char* fallback) {
+    std::string out;
+    out.reserve(std::min<size_t>(s.size(), 48));
+    for (unsigned char c : s) {
+        if (out.size() >= 48) break;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out.empty() ? std::string(fallback) : out;
+}
+
 inline void ClampUserProfile(UserProfile& p) {
     p.uid8 = SanitizeProfileUid8(p.uid8);
-    if (p.displayName.empty()) p.displayName = p.isOwner ? "Owner" : "Player";
-    if (p.displayName.size() > 24) p.displayName.resize(24);
-    for (char& c : p.displayName) {
-        if (static_cast<unsigned char>(c) < 32 || c == '"' || c == '\\') c = ' ';
+    std::string cleaned;
+    cleaned.reserve(p.displayName.size());
+    for (unsigned char c : p.displayName) {
+        if (c < 0x20u || c == 0x7Fu) cleaned.push_back(' ');
+        else cleaned.push_back(static_cast<char>(c));
     }
+    while (!cleaned.empty() && cleaned.front() == ' ') cleaned.erase(cleaned.begin());
+    while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
+    cleaned = TruncateUtf8Bytes(cleaned, 24);
+    while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
+    p.displayName = cleaned.empty() ? std::string(p.isOwner ? "Owner" : "Player") : std::move(cleaned);
+
     p.avatarId = static_cast<uint8_t>(p.avatarId % 12);
     if (!IsValidKidLockPin(p.pinCombo)) p.pinCombo.clear();
-    if (p.themeId.empty()) p.themeId = "sakura";
-    if (p.backdropFxId.empty()) p.backdropFxId = "prism-rays";
+    p.themeId = SanitizeThemeOrFxId(p.themeId, "sakura");
+    p.backdropFxId = SanitizeThemeOrFxId(p.backdropFxId, "prism-rays");
     if (p.languageOverride < -1 || p.languageOverride > 5) p.languageOverride = -1;
     p.exitComboKeys &= 0x0FFFu;
     if (aura_hotkey_popcount(p.exitComboKeys) < 2) p.exitComboKeys = AURA_DEFAULT_QUICK_RETURN;
@@ -180,35 +238,21 @@ inline bool IsSharedSaveNoticeRequired(bool isDsiWare, bool isHomebrew, bool isC
 inline std::string SerializeProfileJson(const UserProfile& in) {
     UserProfile p = in;
     ClampUserProfile(p);
-    char buf[1024];
-    std::snprintf(
-        buf,
-        sizeof(buf),
-        "{\n"
-        "  \"uid8\": \"%s\",\n"
-        "  \"displayName\": \"%s\",\n"
-        "  \"avatarId\": %u,\n"
-        "  \"accentColor\": { \"r\": %u, \"g\": %u, \"b\": %u },\n"
-        "  \"pinCombo\": \"%s\",\n"
-        "  \"themeId\": \"%s\",\n"
-        "  \"backdropFxId\": \"%s\",\n"
-        "  \"languageOverride\": %d,\n"
-        "  \"exitComboKeys\": %u,\n"
-        "  \"isOwner\": %s\n"
-        "}\n",
-        p.uid8.c_str(),
-        p.displayName.c_str(),
-        static_cast<unsigned>(p.avatarId),
-        static_cast<unsigned>(p.accentColor.r),
-        static_cast<unsigned>(p.accentColor.g),
-        static_cast<unsigned>(p.accentColor.b),
-        p.pinCombo.c_str(),
-        p.themeId.c_str(),
-        p.backdropFxId.c_str(),
-        static_cast<int>(p.languageOverride),
-        static_cast<unsigned>(p.exitComboKeys),
-        p.isOwner ? "true" : "false");
-    return std::string(buf);
+    std::string out = "{\n";
+    out += "  \"uid8\": \"" + EscapeJsonString(p.uid8) + "\",\n";
+    out += "  \"displayName\": \"" + EscapeJsonString(p.displayName) + "\",\n";
+    out += "  \"avatarId\": " + std::to_string(static_cast<unsigned>(p.avatarId)) + ",\n";
+    out += "  \"accentColor\": { \"r\": " + std::to_string(static_cast<unsigned>(p.accentColor.r)) +
+           ", \"g\": " + std::to_string(static_cast<unsigned>(p.accentColor.g)) +
+           ", \"b\": " + std::to_string(static_cast<unsigned>(p.accentColor.b)) + " },\n";
+    out += "  \"pinCombo\": \"" + EscapeJsonString(p.pinCombo) + "\",\n";
+    out += "  \"themeId\": \"" + EscapeJsonString(p.themeId) + "\",\n";
+    out += "  \"backdropFxId\": \"" + EscapeJsonString(p.backdropFxId) + "\",\n";
+    out += "  \"languageOverride\": " + std::to_string(static_cast<int>(p.languageOverride)) + ",\n";
+    out += "  \"exitComboKeys\": " + std::to_string(static_cast<unsigned>(p.exitComboKeys)) + ",\n";
+    out += std::string("  \"isOwner\": ") + (p.isOwner ? "true" : "false") + "\n";
+    out += "}\n";
+    return out;
 }
 
 inline bool ParseProfileJsonObject(std::string_view json, size_t& pos, UserProfile& out) {
@@ -301,7 +345,7 @@ inline bool ParseProfileJson(std::string_view json, UserProfile& out) {
 inline std::string SerializeProfilesManifestJson(const ProfilesManifest& m) {
     std::string out = "{\n";
     out += "  \"schemaVersion\": 1,\n";
-    out += "  \"activeUid\": \"" + SanitizeProfileUid8(m.activeUid) + "\",\n";
+    out += "  \"activeUid\": \"" + EscapeJsonString(SanitizeProfileUid8(m.activeUid)) + "\",\n";
     out += std::string("  \"showBootPicker\": ") + (m.showBootPicker ? "true" : "false") + ",\n";
     out += "  \"profiles\": [\n";
     for (size_t i = 0; i < m.profiles.size(); ++i) {
@@ -319,14 +363,17 @@ inline bool ParseProfilesManifestJson(std::string_view json, ProfilesManifest& o
 
     ProfilesManifest m;
     m.profiles.clear();
+    m.activeUid.clear();
     bool sawSchema = false;
+    bool sawCloseBrace = false;
 
     while (pos < json.size()) {
         pos = detail::SkipWs(json, pos);
         if (pos >= json.size()) return false;
-        if (json[pos] == '}') break;
+        if (json[pos] == '}') { ++pos; sawCloseBrace = true; break; }
         if (json[pos] == ',') { ++pos; continue; }
 
+        const size_t beforePos = pos;
         std::string key;
         if (!detail::ParseJsonString(json, pos, key)) return false;
         pos = detail::SkipWs(json, pos);
@@ -355,8 +402,10 @@ inline bool ParseProfilesManifestJson(std::string_view json, ProfilesManifest& o
                 if (pos >= json.size()) return false;
                 if (json[pos] == ']') { ++pos; break; }
                 if (json[pos] == ',') { ++pos; continue; }
+                const size_t itemStart = pos;
                 UserProfile p;
                 if (!ParseProfileJsonObject(json, pos, p)) return false;
+                if (pos <= itemStart) return false;
                 if (m.profiles.size() < 8) {
                     m.profiles.push_back(std::move(p));
                 }
@@ -364,19 +413,27 @@ inline bool ParseProfilesManifestJson(std::string_view json, ProfilesManifest& o
         } else {
             if (!detail::SkipJsonValue(json, pos)) return false;
         }
+        if (pos <= beforePos) return false;
     }
+
+    if (!sawCloseBrace) return false;
+    pos = detail::SkipWs(json, pos);
+    if (pos != json.size()) return false;
 
     if (!sawSchema || m.schemaVersion != ProfilesManifest::kSchemaVersion || m.profiles.empty()) {
         return false;
     }
+    int ownerCount = 0;
     bool foundActive = false;
-    for (const auto& p : m.profiles) {
-        if (p.uid8 == m.activeUid) {
-            foundActive = true;
-            break;
+    for (size_t i = 0; i < m.profiles.size(); ++i) {
+        if (m.profiles[i].isOwner) ++ownerCount;
+        if (m.profiles[i].uid8 == m.activeUid) foundActive = true;
+        for (size_t j = i + 1; j < m.profiles.size(); ++j) {
+            if (m.profiles[i].uid8 == m.profiles[j].uid8) return false;  // Duplicate UID rejected
         }
     }
-    if (!foundActive) m.activeUid = m.profiles[0].uid8;
+    if (ownerCount != 1) return false;   // Strictly 1 owner required
+    if (!foundActive) return false;      // Unknown/missing activeUid rejected cleanly
     out = std::move(m);
     return true;
 }

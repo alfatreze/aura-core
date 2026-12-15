@@ -1063,6 +1063,134 @@ void TestP103ValidatedGenerationReplacementAndRecovery() {
     ++gPassed;
 }
 
+void TestWave3OwnershipManifestConstraintsAndSessionSecurity() {
+    using namespace aura;
+    const uint64_t tid = 0x000400000011C400ULL;
+    const std::string tidHex = FormatTitleId16Hex(tid);
+
+    // 1. P1-09: JSON parser infinite-loop guard + strict duplicate/owner/activeUid checks
+    {
+        std::string_view weirdJson = "{\"a\":,}";
+        size_t pos = 5;
+        CHECK(!detail::SkipJsonValue(weirdJson, pos));  // Zero progress must fail instead of hanging/true!
+
+        ProfilesManifest m;
+        // Duplicate UID8
+        CHECK(!ParseProfilesManifestJson(
+            "{\"schemaVersion\":1,\"activeUid\":\"owner001\",\"profiles\":[{\"uid8\":\"owner001\",\"isOwner\":true},{\"uid8\":\"owner001\",\"isOwner\":false}]}",
+            m));
+        // Two owners rejected
+        CHECK(!ParseProfilesManifestJson(
+            "{\"schemaVersion\":1,\"activeUid\":\"owner001\",\"profiles\":[{\"uid8\":\"owner001\",\"isOwner\":true},{\"uid8\":\"alice002\",\"isOwner\":true}]}",
+            m));
+        // Zero owners rejected
+        CHECK(!ParseProfilesManifestJson(
+            "{\"schemaVersion\":1,\"activeUid\":\"alice002\",\"profiles\":[{\"uid8\":\"alice002\",\"isOwner\":false}]}",
+            m));
+        // Invalid activeUid rejected instead of defaulting silently
+        CHECK(!ParseProfilesManifestJson(
+            "{\"schemaVersion\":1,\"activeUid\":\"ghost999\",\"profiles\":[{\"uid8\":\"owner001\",\"isOwner\":true}]}",
+            m));
+        // Trailing garbage rejected
+        CHECK(!ParseProfilesManifestJson(
+            "{\"schemaVersion\":1,\"activeUid\":\"owner001\",\"profiles\":[{\"uid8\":\"owner001\",\"isOwner\":true}]}TRAILING",
+            m));
+    }
+
+    // 2. P2-14: UTF-8 boundary-safe 24-byte truncation + quote/backslash JSON escaping round-trip
+    {
+        UserProfile p = DefaultOwnerProfile();
+        // 3-byte UTF-8 CJK characters ("あ" = 3 bytes x 9 = 27 bytes -> must cut at 24 bytes without splitting UTF-8!)
+        p.displayName = "あああああああああ";
+        ClampUserProfile(p);
+        CHECK(p.displayName.size() == 24);
+
+        p.displayName = "Quote \"A\" \\ B";
+        p.uid8 = "owner001";
+        ProfilesManifest man;
+        man.activeUid = "owner001";
+        man.profiles = {p};
+        std::string raw = SerializeProfilesManifestJson(man);
+        ProfilesManifest roundTrip;
+        CHECK(ParseProfilesManifestJson(raw, roundTrip));
+        CHECK(roundTrip.profiles.size() == 1);
+        CHECK(roundTrip.profiles[0].displayName == "Quote \"A\" \\ B");
+    }
+
+    // 3. P0-07: Assign 2 files over 4 existing files -> no merged tree, previous archive preserved, intentional empty OK
+    {
+        const std::string root = "/tmp/aura_p007_test";
+        swap_detail::RemoveDirRecursive(root);
+
+        const std::string targetDir = Profile3dsTitleSaveDir(root, "alice002", tidHex);
+        const std::string targetMeta = Profile3dsTitleMetaFile(root, "alice002", tidHex);
+        std::vector<SaveFileEntry> existingFour = {
+            {"/f1.bin", {'1'}}, {"/f2.bin", {'2'}}, {"/sub/f3.bin", {'3'}}, {"/f4.bin", {'4'}}};
+        std::string wErr;
+        CHECK(WriteSnapshotWithManifestAtomic(targetDir, targetMeta, tidHex, existingFour,
+                                              ComputeSaveFingerprint(existingFour), wErr));
+
+        const std::string qDir = root + ProfilePaths::QuarantineDir() + "/" + tidHex + "_20261215_q";
+        std::vector<SaveFileEntry> twoFiles = {{"/new1.bin", {'N', '1'}}, {"/new2.bin", {'N', '2'}}};
+        CHECK(AtomicQuarantineSaveTree(qDir, twoFiles));
+
+        MockSaveSwapHost host;
+        host.liveFiles = twoFiles;
+        std::string archivedPrev;
+        std::string qErr;
+        CHECK(ResolveQuarantinedSaveEx(root, &host, qDir, tid, "alice002", true, true, qErr, &archivedPrev));
+        CHECK(!archivedPrev.empty() && swap_detail::DirExists(archivedPrev));
+
+        // Verify previous 4 files survived in archivedPrev
+        std::vector<SaveFileEntry> prevCheck;
+        CHECK(CollectSdSaveTree(archivedPrev, "", prevCheck));
+        CHECK(prevCheck.size() == 4);
+
+        // Verify new alice002 snapshot has ONLY the 2 quarantined files (no merged f1..f4!)
+        std::vector<SaveFileEntry> newCheck;
+        CHECK(CollectSdSaveTree(targetDir, "", newCheck));
+        CHECK(newCheck.size() == 2);
+
+        // Intentional empty quarantine dir resolves cleanly when live archive is also empty
+        const std::string qEmpty = root + ProfilePaths::QuarantineDir() + "/" + tidHex + "_20261215_empty";
+        swap_detail::EnsureDirTree(qEmpty);
+        host.liveFiles.clear();
+        CHECK(ResolveQuarantinedSaveEx(root, &host, qEmpty, tid, "alice002", false, true, qErr));
+        swap_detail::RemoveDirRecursive(root);
+    }
+
+    // 4. P1-01: Unarmed launch session (failed jump) NEVER trusts external edit; armed session trusts edit
+    {
+        const std::string root = "/tmp/aura_p101_test";
+        swap_detail::RemoveDirRecursive(root);
+        MockSaveSwapHost host;
+        const std::vector<SaveFileEntry> initSave = {{"/main.dat", {'1'}}};
+        const std::string initSha = ComputeSaveFingerprint(initSave);
+        CHECK(SaveActiveSaveOwners(ActiveSaveOwnersFile(root), {{tidHex, "alice002", initSha}}));
+
+        // Prepare unarmed session (simulating launch failure before aptSetChainloader)
+        CHECK(RecordAuraCtrLaunchSession(root, tid, "alice002", initSha, 1797336254ULL, false));
+        host.liveFiles = {{"/main.dat", {'E', 'X', 'T'}}};
+        CHECK(!ConsumeAndTrustPendingCtrLaunchSession(root, host));
+        auto owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ActiveSaveOwnersFile(root)));
+        CHECK(owners.size() == 1 && owners[0].sha256Hex == initSha);  // Must NOT auto-trust!
+
+        // Prepare armed session with owner drift -> refused
+        CHECK(RecordAuraCtrLaunchSession(root, tid, "owner001", initSha, 1797336255ULL, true));
+        CHECK(!ConsumeAndTrustPendingCtrLaunchSession(root, host));  // Owner is still alice002, refused!
+
+        // Valid armed session matching alice002 + previousSha256 -> trusted cleanly!
+        CHECK(RecordAuraCtrLaunchSession(root, tid, "alice002", initSha, 1797336256ULL, false));
+        CHECK(ArmAuraCtrLaunchSession(root, tid));
+        CHECK(ConsumeAndTrustPendingCtrLaunchSession(root, host));
+        owners = ParseActiveSaveOwners(swap_detail::ReadTextFile(ActiveSaveOwnersFile(root)));
+        CHECK(owners.size() == 1 && owners[0].sha256Hex == ComputeSaveFingerprint(host.liveFiles));
+        swap_detail::RemoveDirRecursive(root);
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1080,6 +1208,7 @@ int main() {
     TestPhase3CheckpointSwapEngineAndCrashRecovery();
     TestP103ValidatedGenerationReplacementAndRecovery();
     TestWave2SnapshotRecoveryAndIdentity();
+    TestWave3OwnershipManifestConstraintsAndSessionSecurity();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
