@@ -32,4 +32,11 @@ inline bool ValidateBacklogJsonKeys(std::string_view json) {
            JsonHasKey(json, "entries");
 }
 
+inline bool ValidateEffectJsonKeys(std::string_view json) {
+    return JsonHasKey(json, "schemaVersion") &&
+           JsonHasKey(json, "id") &&
+           JsonHasKey(json, "name") &&
+           JsonHasKey(json, "layers");
+}
+
 }  // namespace aura

@@ -66,6 +66,10 @@ struct AuraPaths {
         return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/themes";
     }
 
+    static std::string EffectsDir(EcosystemPlatform plat) {
+        return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/effects";
+    }
+
     static std::string ThemeJsonPath(EcosystemPlatform plat, std::string_view themeId) {
         return ThemesDir(plat) + "/" + std::string(themeId) + "/theme.json";
     }
@@ -136,6 +140,7 @@ struct AuraSettings {
     uint8_t nightStartHour = 19;
     bool audioMuted = false;
     bool bgmEnabled = true;
+    std::string backdropFxId = "prism-rays";
 
     void Clamp() {
         if (darkModeOverride > 2) darkModeOverride = 0;
@@ -146,6 +151,7 @@ struct AuraSettings {
         if (nightStartHour > 23) nightStartHour = 19;
         if (dayThemeId.empty()) dayThemeId = "sakura-light";
         if (nightThemeId.empty()) nightThemeId = "sakura";
+        if (backdropFxId.empty()) backdropFxId = "prism-rays";
         if (guestPin.size() != 4) {
             guestPin = "1234";
         } else {

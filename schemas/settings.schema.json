@@ -38,6 +38,7 @@
     "dayStartHour": { "type": "integer", "minimum": 0, "maximum": 23 },
     "nightStartHour": { "type": "integer", "minimum": 0, "maximum": 23 },
     "audioMuted": { "type": "boolean" },
-    "bgmEnabled": { "type": "boolean" }
+    "bgmEnabled": { "type": "boolean" },
+    "backdropFxId": { "type": "string", "minLength": 1 }
   }
 }

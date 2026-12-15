@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuraBackdropEffect",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "name", "layers"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 48 },
+    "description": { "type": "string", "maxLength": 160 },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 3,
+      "items": { "type": "string", "enum": ["n3ds", "o3ds", "ds"] }
+    },
+    "dsFallback": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$" },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["gradient", "case_refraction", "particles", "ribbons", "mesh_grid"]
+          },
+          "shape": {
+            "type": "string",
+            "enum": ["petal", "starlight", "bokeh_orb", "sprite"]
+          },
+          "primaryColor": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              {
+                "type": "object",
+                "properties": {
+                  "source": { "type": "string" },
+                  "t": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                  "r": { "type": "integer", "minimum": 0, "maximum": 255 },
+                  "g": { "type": "integer", "minimum": 0, "maximum": 255 },
+                  "b": { "type": "integer", "minimum": 0, "maximum": 255 }
+                }
+              }
+            ]
+          },
+          "secondaryColor": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              {
+                "type": "object",
+                "properties": {
+                  "source": { "type": "string" },
+                  "t": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                  "r": { "type": "integer", "minimum": 0, "maximum": 255 },
+                  "g": { "type": "integer", "minimum": 0, "maximum": 255 },
+                  "b": { "type": "integer", "minimum": 0, "maximum": 255 }
+                }
+              }
+            ]
+          },
+          "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "crestOpacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "speed": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
+          "amplitude": { "type": "number", "minimum": 0.0, "maximum": 32.0 },
+          "spread": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "gustReactivity": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+          "sprite": { "type": "string", "maxLength": 48 },
+          "spriteMaxW": { "type": "integer", "minimum": 1, "maximum": 64 },
+          "spriteMaxH": { "type": "integer", "minimum": 1, "maximum": 64 },
+          "tiers": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "n3ds": { "$ref": "#/$defs/tierCaps" },
+              "o3ds": { "$ref": "#/$defs/tierCaps" },
+              "ds": { "$ref": "#/$defs/tierCaps" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "tierCaps": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "count": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "secondary": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "amplitude": { "type": "number", "minimum": 0.0, "maximum": 32.0 },
+        "opacityScale": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "extraCaustic": { "type": "boolean" }
+      }
+    }
+  }
+}

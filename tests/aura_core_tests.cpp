@@ -1,3 +1,4 @@
+#include "aura/backdrop_fx.hpp"
 #include "aura/color.hpp"
 #include "aura/gift_unwrap.hpp"
 #include "aura/i18n.hpp"
@@ -286,6 +287,104 @@ void TestSharedSchemasAndGoldenFixtures() {
     std::string backlogJson = readAll("schemas/golden/backlog_golden.json");
     CHECK(!backlogJson.empty());
     CHECK(ValidateBacklogJsonKeys(backlogJson));
+    CHECK(AuraPaths::EffectsDir(EcosystemPlatform::Ctr3ds) == "/_aura/effects");
+    CHECK(AuraPaths::EffectsDir(EcosystemPlatform::NtrPico) == "/_pico/effects");
+    ++gPassed;
+}
+
+void TestBackdropFxParsingClampingAndFallbacks() {
+    using namespace aura;
+    auto readAll = [](const char* rel) -> std::string {
+        std::ifstream ifs(rel);
+        std::ostringstream buf;
+        buf << ifs.rdbuf();
+        return buf.str();
+    };
+
+    // 1. Parse and verify all 6 canonical effect.json packs on disk.
+    auto builtIns = LoadBuiltInBackdropEffects();
+    CHECK(builtIns.size() == 6);
+
+    const char* ids[6] = {"prism-rays", "sakura-drift", "silk-wave", "aurora-mesh", "starlight-bokeh", "calm"};
+    for (const char* id : ids) {
+        std::string path = std::string("effects/") + id + "/effect.json";
+        std::string raw = readAll(path.c_str());
+        CHECK(!raw.empty());
+        CHECK(ValidateEffectJsonKeys(raw));
+        BackdropEffectSpec spec;
+        CHECK(ParseBackdropEffectJson(raw, id, spec));
+        CHECK(spec.id == id);
+    }
+
+    // Verify specific locked visual caps & whisper-soft silk wave parameters.
+    const auto* prism = ResolveEffectForTarget(builtIns, "prism-rays", FxTarget::N3ds, false);
+    CHECK(prism && prism->layers.size() == 2 && prism->layers[1].kind == FxLayerKind::CaseRefraction);
+    CHECK(prism->layers[1].n3ds.count == 5 && prism->layers[1].n3ds.extraCaustic);
+    CHECK(prism->layers[1].o3ds.count == 3 && !prism->layers[1].o3ds.extraCaustic);
+
+    const auto* sakura = ResolveEffectForTarget(builtIns, "sakura-drift", FxTarget::N3ds, false);
+    CHECK(sakura && sakura->layers.size() == 3);
+    CHECK(sakura->layers[1].n3ds.count == 32 && sakura->layers[1].o3ds.count == 16 && sakura->layers[1].ds.count == 12);
+
+    const auto* silk = ResolveEffectForTarget(builtIns, "silk-wave", FxTarget::N3ds, false);
+    CHECK(silk && silk->layers.size() == 2 && silk->layers[1].kind == FxLayerKind::Ribbons);
+    CHECK(silk->layers[1].opacity >= 0.05f && silk->layers[1].opacity <= 0.08f);
+    CHECK(silk->layers[1].crestOpacity >= 0.18f && silk->layers[1].crestOpacity <= 0.22f);
+    CHECK(silk->layers[1].amplitude >= 6.0f && silk->layers[1].amplitude <= 10.0f);
+    CHECK(silk->layers[1].n3ds.count == 3 && silk->layers[1].n3ds.secondary == 48);
+    CHECK(silk->layers[1].o3ds.count == 2 && silk->layers[1].o3ds.secondary == 24);
+    CHECK(silk->layers[1].ds.count == 2 && silk->layers[1].ds.secondary == 16);
+
+    const auto* aurora = ResolveEffectForTarget(builtIns, "aurora-mesh", FxTarget::N3ds, false);
+    CHECK(aurora && aurora->layers[1].n3ds.count == 8 && aurora->layers[1].n3ds.secondary == 6);
+    CHECK(aurora->layers[1].o3ds.count == 6 && aurora->layers[1].o3ds.secondary == 4);
+
+    const auto* bokeh = ResolveEffectForTarget(builtIns, "starlight-bokeh", FxTarget::Ds, false);
+    CHECK(bokeh && bokeh->layers[1].n3ds.count == 18 && bokeh->layers[1].o3ds.count == 10 && bokeh->layers[1].ds.count == 8);
+
+    // 2. Target fallback + Reduce Motion enforcement.
+    const auto* dsPrism = ResolveEffectForTarget(builtIns, "prism-rays", FxTarget::Ds, false);
+    CHECK(dsPrism && dsPrism->id == "sakura-drift");
+    const auto* dsAurora = ResolveEffectForTarget(builtIns, "aurora-mesh", FxTarget::Ds, false);
+    CHECK(dsAurora && dsAurora->id == "sakura-drift");
+    const auto* reduced = ResolveEffectForTarget(builtIns, "prism-rays", FxTarget::N3ds, true);
+    CHECK(reduced && reduced->id == "calm");
+
+    // 3. Clamping malformed / extreme SD effect JSON (layers > 4, particle counts = 9999, sprite > 64, path traversal).
+    const std::string wildJson = R"({
+      "schemaVersion": 1,
+      "id": "Wild Effect!!",
+      "name": "Wild",
+      "targets": ["n3ds", "o3ds", "ds"],
+      "layers": [
+        { "kind": "gradient", "opacity": 5.0 },
+        { "kind": "particles", "shape": "sprite", "sprite": "../../etc/passwd", "spriteMaxW": 256, "spriteMaxH": 128,
+          "opacity": -2.0, "speed": 99.0, "amplitude": 999.0,
+          "tiers": { "n3ds": { "count": 9999 }, "o3ds": { "count": 9999 }, "ds": { "count": 9999 } } },
+        { "kind": "ribbons", "tiers": { "n3ds": { "count": 50, "secondary": 500 }, "o3ds": { "count": 20, "secondary": 200 }, "ds": { "count": 10, "secondary": 100 } } },
+        { "kind": "case_refraction", "tiers": { "n3ds": { "count": 99 }, "o3ds": { "count": 99 }, "ds": { "count": 99, "extraCaustic": true } } },
+        { "kind": "mesh_grid", "tiers": { "n3ds": { "count": 99, "secondary": 99 } } }
+      ]
+    })";
+    BackdropEffectSpec clamped;
+    CHECK(ParseBackdropEffectJson(wildJson, "fallback", clamped));
+    CHECK(clamped.layers.size() == 4);
+    CHECK(clamped.id == "wildeffect");
+    CHECK(clamped.layers[0].opacity <= 1.0f);
+    CHECK(clamped.layers[1].spriteFile.empty());
+    CHECK(clamped.layers[1].spriteMaxW <= 64 && clamped.layers[1].spriteMaxH <= 64);
+    CHECK(clamped.layers[1].opacity == 0.0f && clamped.layers[1].speed <= 4.0f && clamped.layers[1].amplitude <= 32.0f);
+    CHECK(clamped.layers[1].n3ds.count <= 48 && clamped.layers[1].o3ds.count <= 24 && clamped.layers[1].ds.count <= 16);
+    CHECK(clamped.layers[2].n3ds.count <= 4 && clamped.layers[2].n3ds.secondary <= 64);
+    CHECK(clamped.layers[2].o3ds.count <= 3 && clamped.layers[2].o3ds.secondary <= 32);
+    CHECK(clamped.layers[2].ds.count <= 2 && clamped.layers[2].ds.secondary <= 20);
+    CHECK(clamped.layers[3].n3ds.count <= 6 && clamped.layers[3].o3ds.count <= 4 && clamped.layers[3].ds.count == 0);
+    CHECK(!clamped.layers[3].ds.extraCaustic);
+
+    // 4. Reject invalid schemaVersion or empty layers.
+    BackdropEffectSpec bad;
+    CHECK(!ParseBackdropEffectJson(R"({"schemaVersion":99,"id":"bad","name":"Bad","layers":[{"kind":"gradient"}]})", "bad", bad));
+    CHECK(!ParseBackdropEffectJson(R"({"schemaVersion":1,"id":"empty","name":"Empty","layers":[]})", "empty", bad));
     ++gPassed;
 }
 
@@ -299,6 +398,7 @@ int main() {
     TestMetadataPathsAndHelpers();
     TestNdsStaticAndAnimatedDsiBannerDecode();
     TestSharedSchemasAndGoldenFixtures();
+    TestBackdropFxParsingClampingAndFallbacks();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
