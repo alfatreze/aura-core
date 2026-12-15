@@ -31,6 +31,13 @@
     "guestPin": { "type": "string", "pattern": "^[0-9]{4}$" },
     "locale": { "type": "string", "enum": ["en", "es", "ja", "fr", "de"] },
     "highContrast": { "type": "boolean" },
-    "reducedMotion": { "type": "boolean" }
+    "reducedMotion": { "type": "boolean" },
+    "autoDayNight": { "type": "boolean" },
+    "dayThemeId": { "type": "string", "minLength": 1 },
+    "nightThemeId": { "type": "string", "minLength": 1 },
+    "dayStartHour": { "type": "integer", "minimum": 0, "maximum": 23 },
+    "nightStartHour": { "type": "integer", "minimum": 0, "maximum": 23 },
+    "audioMuted": { "type": "boolean" },
+    "bgmEnabled": { "type": "boolean" }
   }
 }

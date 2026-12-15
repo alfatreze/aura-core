@@ -5,6 +5,7 @@
 #include "aura/nds_banner.hpp"
 #include "aura/physics.hpp"
 #include "aura/schema_contract.hpp"
+#include "aura/shelves.hpp"
 #include "aura/theme.hpp"
 
 #include <cmath>
@@ -197,6 +198,24 @@ void TestMetadataPathsAndHelpers() {
     CHECK(AuraPaths::CheckpointSavesDir() == "/3ds/Checkpoint/saves");
     CHECK(AuraPaths::CheckpointExtDataDir() == "/3ds/Checkpoint/extdata");
     CHECK(AuraPaths::Covers3dsDir() == "/_aura/covers/3ds");
+    CHECK(AuraPaths::ShelvesPath(EcosystemPlatform::Ctr3ds) == "/_aura/shelves.json");
+    CHECK(AuraPaths::RosalinaScreenshotsDir() == "/luma/screenshots");
+
+    st.autoDayNight = true;
+    st.dayThemeId = "sakura-light";
+    st.nightThemeId = "midnight-ocean";
+    st.dayStartHour = 7;
+    st.nightStartHour = 19;
+    CHECK(IsDaytimeHour(12, 7, 19));
+    CHECK(!IsDaytimeHour(22, 7, 19));
+    CHECK(ResolveDayNightThemeId(st, 10) == "sakura-light");
+    CHECK(ResolveDayNightThemeId(st, 22) == "midnight-ocean");
+
+    CustomShelf cozy{"cozy", "Cozy Games", PickShelfAccent(1), {}};
+    CHECK(ToggleShelfItem(cozy, "0004000000086300"));
+    CHECK(ShelfContainsItem(cozy, "0004000000086300"));
+    CHECK(!ToggleShelfItem(cozy, "0004000000086300"));
+    CHECK(SlugifyShelfId("Zelda & Cozy!") == "zelda-cozy");
 
     CHECK(std::string(BacklogRibbonLabel(BacklogRibbon::Playing)) == "Playing");
     CHECK(std::string(BacklogRibbonSlug(BacklogRibbon::Completed100)) == "completed_100");

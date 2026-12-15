@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuraShelves",
+  "type": "object",
+  "required": ["version", "shelves"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "shelves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "accent", "itemKeys"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 36 },
+          "accent": {
+            "type": "object",
+            "required": ["r", "g", "b"],
+            "properties": {
+              "r": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "g": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "b": { "type": "integer", "minimum": 0, "maximum": 255 }
+            }
+          },
+          "itemKeys": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  }
+}

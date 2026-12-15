@@ -94,6 +94,14 @@ struct AuraPaths {
         return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/backlog.json";
     }
 
+    static std::string ShelvesPath(EcosystemPlatform plat) {
+        return std::string(plat == EcosystemPlatform::Ctr3ds ? CTR_ROOT : PICO_ROOT) + "/shelves.json";
+    }
+
+    static std::string RosalinaScreenshotsDir() {
+        return "/luma/screenshots";
+    }
+
     static std::string CheckpointSavesDir() {
         return "/3ds/Checkpoint/saves";
     }
@@ -121,12 +129,23 @@ struct AuraSettings {
     std::string locale = "en";
     bool highContrast = false;
     bool reducedMotion = false;
+    bool autoDayNight = false;
+    std::string dayThemeId = "sakura-light";
+    std::string nightThemeId = "sakura";
+    uint8_t dayStartHour = 7;
+    uint8_t nightStartHour = 19;
+    bool audioMuted = false;
+    bool bgmEnabled = true;
 
     void Clamp() {
         if (darkModeOverride > 2) darkModeOverride = 0;
         if (accentPreset > 6) accentPreset = 0;
         if (petalDensity > 3) petalDensity = 2;
         if (depth3dPercent > 100) depth3dPercent = 100;
+        if (dayStartHour > 23) dayStartHour = 7;
+        if (nightStartHour > 23) nightStartHour = 19;
+        if (dayThemeId.empty()) dayThemeId = "sakura-light";
+        if (nightThemeId.empty()) nightThemeId = "sakura";
         if (guestPin.size() != 4) {
             guestPin = "1234";
         } else {
@@ -142,6 +161,22 @@ struct AuraSettings {
         }
     }
 };
+
+inline bool IsDaytimeHour(int hour24, uint8_t dayStart = 7, uint8_t nightStart = 19) {
+    int h = ((hour24 % 24) + 24) % 24;
+    if (dayStart == nightStart) return true;
+    if (dayStart < nightStart) {
+        return h >= static_cast<int>(dayStart) && h < static_cast<int>(nightStart);
+    }
+    return h >= static_cast<int>(dayStart) || h < static_cast<int>(nightStart);
+}
+
+inline std::string ResolveDayNightThemeId(const AuraSettings& st, int hour24) {
+    if (!st.autoDayNight) return st.themeId;
+    return IsDaytimeHour(hour24, st.dayStartHour, st.nightStartHour)
+        ? st.dayThemeId
+        : st.nightThemeId;
+}
 
 /// @brief Safely extracts up to 4 uppercase/printable ROM code chars without precision formatting.
 inline void CopyGameCode4(char* dst, size_t dstSize, const char* gameCode) {
