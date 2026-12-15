@@ -9,7 +9,9 @@
 #include "aura/i18n.hpp"
 #include "aura/metadata.hpp"
 #include "aura/nds_banner.hpp"
+#include "aura/nds_bootstrap_tx.hpp"
 #include "aura/physics.hpp"
+#include "aura/pico_swap_protocol.hpp"
 #include "aura/profiles.hpp"
 #include "aura/save_swap_engine.hpp"
 #include "aura/schema_contract.hpp"
@@ -1191,6 +1193,139 @@ void TestWave3OwnershipManifestConstraintsAndSessionSecurity() {
     ++gPassed;
 }
 
+void TestWave4TrackBIdentityLoaderTxAndBounds() {
+    using namespace aura;
+
+    // 1. P0-10: Canonicalization + prefix stripping (NTR-AMCE == AMCE) + Mod19 vs Mod20 FNV32 disambiguation
+    {
+        char liteOut[128]{}, auraOut[128]{}, lensOut[128]{};
+        CHECK(aura_resolve_save(false, "alice002", "AMCE", "/roms/nds/Mario Kart DS.nds", liteOut, sizeof(liteOut)));
+        CHECK(aura_resolve_save(false, "alice002", "NTR-AMCE", "sdmc:/roms/nds/Mario Kart DS.nds", auraOut, sizeof(auraOut)));
+        CHECK(aura_resolve_save(false, "alice002", "AMCE", "roms\\nds\\Mario Kart DS.nds", lensOut, sizeof(lensOut)));
+        CHECK(std::string(liteOut) == std::string(auraOut));
+        CHECK(std::string(liteOut) == std::string(lensOut));
+        std::printf("  [GOLDEN P0-10 MKDS] %s\n", liteOut);
+
+        // Historically colliding CRC-8 pairs Mod19 vs Mod20 both give crc8=fb, but distinct FNV32!
+        CHECK(aura_crc8_path("/roms/nds/Mod19.nds") == aura_crc8_path("/roms/nds/Mod20.nds"));
+        char mod19[128]{}, mod20[128]{};
+        CHECK(aura_resolve_save(false, "alice002", "ADAE", "/roms/nds/Mod19.nds", mod19, sizeof(mod19)));
+        CHECK(aura_resolve_save(false, "alice002", "ADAE", "/roms/nds/Mod20.nds", mod20, sizeof(mod20)));
+        CHECK(std::string(mod19) != std::string(mod20));
+
+        // Slot 0..3 isolation + reject excessive truncation
+        char slot2[128]{}, tooSmall[12]{};
+        CHECK(aura_resolve_ds_slot_save_path(false, "alice002", "NTR-AMCE", "roms/nds/MKDS.nds", 2, slot2, sizeof(slot2)));
+        CHECK(std::string(slot2).ends_with(".sav2"));
+        CHECK(!aura_resolve_ds_slot_save_path(true, "owner001", "AMCE", "/roms/nds/LongRomTitle.nds", 0, tooSmall, sizeof(tooSmall)));
+    }
+
+    // 2. P1-05 & P1-07: Complete binary image validation + DLDI bounds validation
+    {
+        uint8_t img9[1024]{};
+        uint8_t img7[sizeof(pload_header7_t) + 256]{};
+        auto* h7 = reinterpret_cast<pload_header7_t*>(img7);
+        bool hasPle1 = false;
+        char err[128]{};
+
+        // Truncated ARM9 or odd entryPoint rejected
+        h7->apiVersion = 4;
+        h7->entryPoint = 0x06000491u;  // Odd!
+        h7->enhanced.magic = PLOAD_ENHANCED_MAGIC;
+        CHECK(!pload_validate_images(img9, 256, img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+        CHECK(!pload_validate_images(img9, sizeof(img9), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+
+        // EntryPoint past binary end rejected
+        h7->entryPoint = static_cast<uint32_t>(0x06000000u + sizeof(img7) + 4u);
+        CHECK(!pload_validate_images(img9, sizeof(img9), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+
+        // Legacy v1 binary with small header size & no PLE1 passes with hasPle1 == false
+        h7->apiVersion = 1;
+        h7->entryPoint = 0x06000320u;
+        CHECK(pload_validate_images(img9, sizeof(img9), img7, 0x380u, &hasPle1, err, sizeof(err)));
+        CHECK(!hasPle1);
+
+        // Full v4 + PLE1 binary passes with hasPle1 == true
+        h7->apiVersion = 4;
+        h7->entryPoint = 0x06000490u;
+        h7->enhanced.magic = PLOAD_ENHANCED_MAGIC;
+        CHECK(pload_validate_images(img9, sizeof(img9), img7, sizeof(img7), &hasPle1, err, sizeof(err)));
+        CHECK(hasPle1);
+
+        // DLDI 8K, 16K ok vs 32K exceeding 16K ARM7 IWRAM rejected
+        uint8_t dldi[64]{};
+        dldi[0] = 0xED; dldi[1] = 0xA5; dldi[2] = 0x8D; dldi[3] = 0xBF;
+        dldi[0x0D] = 13;  // 8 KiB
+        dldi[0x0F] = 14;  // allocated 16 KiB
+        size_t copyBytes = 0;
+        CHECK(pload_validate_dldi_bounds(dldi, 16384u, 16384u, &copyBytes) && copyBytes == 8192u);
+        dldi[0x0D] = 14;  // 16 KiB
+        CHECK(pload_validate_dldi_bounds(dldi, 16384u, 16384u, &copyBytes) && copyBytes == 16384u);
+        dldi[0x0D] = 15;  // 32 KiB
+        dldi[0x0F] = 15;
+        CHECK(!pload_validate_dldi_bounds(dldi, 32768u, 16384u, &copyBytes));  // Exceeds ARM7 16K IWRAM!
+    }
+
+    // 3. P0-09: PicoSwapJournalV2 strict parse/reject
+    {
+        PicoSwapJournalV2 j;
+        j.txId = "tx01";
+        j.writer = "lumen";
+        j.phase = "COMMITTING";
+        j.targetPackId = "official";
+        j.hadPrev9 = true;
+        j.hadPrev7 = true;
+        j.prevSha9 = std::string(64, 'a');
+        j.prevSha7 = std::string(64, 'b');
+        j.newSha9 = std::string(64, 'c');
+        j.newSha7 = std::string(64, 'd');
+        std::string raw = SerializePicoSwapJournalV2(j);
+        PicoSwapJournalV2 parsed;
+        CHECK(ParsePicoSwapJournalV2(raw, parsed));
+        CHECK(parsed.writer == "lumen" && parsed.phase == "COMMITTING");
+        CHECK(!ParsePicoSwapJournalV2("{\"schemaVersion\":1,\"state\":\"DONE\"}", parsed));
+        CHECK(!ParsePicoSwapJournalV2(raw + "GARBAGE", parsed));
+    }
+
+    // 4. P1-04: nds-bootstrap.ini transaction (original present, absent, and external modification respected)
+    {
+        const std::string root = "/tmp/aura_p104_test";
+        swap_detail::RemoveDirRecursive(root);
+        swap_detail::EnsureDirTree(root);
+        const std::string pend = root + "/pending.ini";
+        const std::string glob = root + "/global.ini";
+        const std::string bak = root + "/backup.bak";
+        const std::string txp = root + "/tx.json";
+
+        // Case A: Original present -> staged -> restored cleanly
+        CHECK(aura_atomic_write_bytes(glob.c_str(), "ORIG_INI=1\n", 11));
+        CHECK(aura_atomic_write_bytes(pend.c_str(), "AURA_INI=1\n", 11));
+        std::string err;
+        CHECK(StageNdsBootstrapIniTx(pend, glob, bak, txp, "tx1", err));
+        CHECK(!aura_fs_file_exists(pend.c_str()));
+        CHECK(RestoreNdsBootstrapIniTx(glob, bak, txp) == BootstrapRestoreStatus::RestoredOriginal);
+        CHECK(swap_detail::ReadTextFile(glob) == "ORIG_INI=1\n");
+
+        // Case B: Original absent -> staged -> removed cleanly
+        std::remove(glob.c_str());
+        CHECK(aura_atomic_write_bytes(pend.c_str(), "AURA_INI=2\n", 11));
+        CHECK(StageNdsBootstrapIniTx(pend, glob, bak, txp, "tx2", err));
+        CHECK(RestoreNdsBootstrapIniTx(glob, bak, txp) == BootstrapRestoreStatus::RemovedStagedOriginalAbsent);
+        CHECK(!aura_fs_file_exists(glob.c_str()));
+
+        // Case C: External edit after staging -> MUST NOT overwrite user's newer INI!
+        CHECK(aura_atomic_write_bytes(glob.c_str(), "ORIG_INI=3\n", 11));
+        CHECK(aura_atomic_write_bytes(pend.c_str(), "AURA_INI=3\n", 11));
+        CHECK(StageNdsBootstrapIniTx(pend, glob, bak, txp, "tx3", err));
+        CHECK(aura_atomic_write_bytes(glob.c_str(), "TWILIGHT_EDITED=1\n", 18));
+        CHECK(RestoreNdsBootstrapIniTx(glob, bak, txp) == BootstrapRestoreStatus::SkippedExternalModification);
+        CHECK(swap_detail::ReadTextFile(glob) == "TWILIGHT_EDITED=1\n");
+        swap_detail::RemoveDirRecursive(root);
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1209,6 +1344,7 @@ int main() {
     TestP103ValidatedGenerationReplacementAndRecovery();
     TestWave2SnapshotRecoveryAndIdentity();
     TestWave3OwnershipManifestConstraintsAndSessionSecurity();
+    TestWave4TrackBIdentityLoaderTxAndBounds();
 
     std::printf("=== Aura Core C++20 Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
