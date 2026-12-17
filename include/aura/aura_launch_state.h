@@ -200,18 +200,22 @@ static inline bool aura_load_and_consume_launch_state(const char* path, AuraLaun
 /// @brief Extracts playframes=<N> from argv when returning from rasalopa/enhanced Pico-Loader.
 static inline bool aura_parse_playframes_arg(int argc, const char* const* argv, uint32_t* outFrames) {
     if (!argv || !outFrames || argc <= 0) return false;
+    bool found = false;
+    uint32_t frames = 0;
     for (int i = 0; i < argc; ++i) {
         const char* a = argv[i];
-        if (!a) continue;
-        if (strncmp(a, "playframes=", 11) == 0) {
-            const char* num = a + 11;
-            if (!isdigit((unsigned char)num[0])) continue;
-            unsigned long val = strtoul(num, NULL, 10);
-            *outFrames = (uint32_t)val;
-            return true;
+        if (!a || strncmp(a, "playframes=", 11) != 0) continue;
+        if (found || !a[11]) return false;
+        found = true;
+        // Reject malformed, duplicate or implausible receipts before any narrowing.
+        for (const char* n = a + 11; *n; ++n) {
+            if (*n < '0' || *n > '9') return false;
+            frames = frames * 10u + (uint32_t)(*n - '0');
+            if (frames > 24u * 60u * 3600u) return false;
         }
     }
-    return false;
+    if (found) *outFrames = frames;
+    return found;
 }
 
 #ifdef __cplusplus

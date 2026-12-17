@@ -499,6 +499,12 @@ void TestPhase1LoaderContractLaunchStateAndHotkeys() {
     uint32_t frames = 0;
     CHECK(aura_parse_playframes_arg(3, argvSim, &frames));
     CHECK(frames == 36000u);
+    for (const auto* bad : {"playframes=1x", "playframes=429496729600", "playframes=5184001", "playframes=-1"}) {
+        const char* badArgs[] = {"launcher",bad};
+        CHECK(!aura_parse_playframes_arg(2,badArgs,&frames));
+    }
+    const char* duplicate[] = {"playframes=3600","playframes=7200"};
+    CHECK(!aura_parse_playframes_arg(2,duplicate,&frames));
 
     // 3. Centralized hotkey validation rejects collisions & single buttons
     char err[128]{};
