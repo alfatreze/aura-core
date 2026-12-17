@@ -305,7 +305,7 @@ static inline AuraSaveBindResult aura_check_or_bind_ds_save_rom(
     bool writeIfMissing) {
 
     if (!saveFsPath || saveFsPath[0] == '\0') return AURA_BIND_ERROR;
-    char canon[AURA_MAX_SAVE_PATH];
+    char canon[512];
     if (!aura_canonicalize_rom_path(rawRomPath, canon, sizeof(canon))) {
         return AURA_BIND_ERROR;
     }
@@ -320,9 +320,9 @@ static inline AuraSaveBindResult aura_check_or_bind_ds_save_rom(
     if (metaProbe == AURA_PROBE_REGULAR) {
         FILE* f = fopen(metaPath, "rb");
         if (!f) return AURA_BIND_ERROR;
-        char stored[AURA_MAX_SAVE_PATH + 8];
+        char stored[sizeof(canon) + 8];
         size_t n = fread(stored, 1, sizeof(stored) - 1, f);
-        bool err = ferror(f) != 0;
+        bool err = ferror(f) != 0 || !feof(f) || memchr(stored, '\0', n) != NULL;
         fclose(f);
         if (err) return AURA_BIND_ERROR;
         stored[n] = '\0';
@@ -337,7 +337,7 @@ static inline AuraSaveBindResult aura_check_or_bind_ds_save_rom(
     if (savProbe == AURA_PROBE_ERROR) return AURA_BIND_ERROR;
     if (!writeIfMissing) return AURA_BIND_OK_NEW;
 
-    char line[AURA_MAX_SAVE_PATH + 4];
+    char line[sizeof(canon) + 4];
     int ln = snprintf(line, sizeof(line), "%s\n", canon);
     if (ln <= 0 || (size_t)ln >= sizeof(line)) return AURA_BIND_ERROR;
     return aura_atomic_write_bytes(metaPath, line, (size_t)ln) ? AURA_BIND_OK_NEW : AURA_BIND_ERROR;

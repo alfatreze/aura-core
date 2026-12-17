@@ -140,8 +140,16 @@ inline bool StageNdsBootstrapIniTx(
     const std::string& txId,
     std::string& outError) {
 
+    // Never replace an unrecovered generation. Restore must be attempted first.
+    if (aura_fs_probe_file(txJsonPath.c_str()) != AURA_PROBE_ABSENT ||
+        aura_fs_probe_file(backupIniPath.c_str()) != AURA_PROBE_ABSENT ||
+        aura_fs_probe_file(globalIniPath.c_str()) == AURA_PROBE_ERROR) {
+        outError = "Check the previous nds-bootstrap transaction first";
+        return false;
+    }
     std::string stagedSha;
-    if (!ComputeFileSha256Hex(pendingIniPath, stagedSha)) {
+    if (!aura_validate_nonempty_file(pendingIniPath.c_str(), nullptr) ||
+        !ComputeFileSha256Hex(pendingIniPath, stagedSha)) {
         outError = "Failed hashing staged nds-bootstrap.ini";
         return false;
     }
@@ -172,6 +180,12 @@ inline bool StageNdsBootstrapIniTx(
     }
 
     if (!WriteNdsBootstrapTxJson(txJsonPath, tx)) {
+        // Only remove an identical redundant backup if the journal never landed.
+        std::string liveSha;
+        if (tx.originalExisted && aura_fs_probe_file(txJsonPath.c_str()) == AURA_PROBE_ABSENT &&
+            aura_fs_probe_file((txJsonPath + ".part").c_str()) == AURA_PROBE_ABSENT &&
+            ComputeFileSha256Hex(globalIniPath, liveSha) && liveSha == tx.originalSha256)
+            std::remove(backupIniPath.c_str());
         outError = "Failed writing nds-bootstrap transaction record";
         return false;
     }
@@ -204,11 +218,19 @@ inline BootstrapRestoreStatus RestoreNdsBootstrapIniTx(
     const std::string& backupIniPath,
     const std::string& txJsonPath) {
 
-    if (aura_recover_atomic_file_validated(globalIniPath.c_str(), aura_validate_nonempty_file, nullptr) ==
+    // A user may intentionally have an empty INI. A partial write, however,
+    // must not take precedence over a complete, recoverable generation.
+    auto iniValidator = [](const char* path, void*) -> bool {
+        const std::string_view name(path);
+        if (name.size() >= 5 && name.substr(name.size()-5) == ".part")
+            return aura_validate_nonempty_file(path, nullptr);
+        return aura_fs_probe_file(path) == AURA_PROBE_REGULAR;
+    };
+    if (aura_recover_atomic_file_validated(globalIniPath.c_str(), iniValidator, nullptr) ==
         AURA_RECOVER_BLOCKED_CORRUPT) {
         return BootstrapRestoreStatus::FailedPreserveEvidence;
     }
-    if (aura_recover_atomic_file_validated(backupIniPath.c_str(), aura_validate_nonempty_file, nullptr) ==
+    if (aura_recover_atomic_file_validated(backupIniPath.c_str(), iniValidator, nullptr) ==
         AURA_RECOVER_BLOCKED_CORRUPT) {
         return BootstrapRestoreStatus::FailedPreserveEvidence;
     }
@@ -222,6 +244,16 @@ inline BootstrapRestoreStatus RestoreNdsBootstrapIniTx(
         return BootstrapRestoreStatus::FailedPreserveEvidence;
     }
     if (txProbe == AURA_PROBE_ABSENT) {
+        const auto backup = aura_fs_probe_file(backupIniPath.c_str());
+        if (backup == AURA_PROBE_ABSENT) return BootstrapRestoreStatus::Clean;
+        // Crash between backup and journal publication. Never discard an
+        // unmatched backup or guess which copy was intended.
+        std::string original, live;
+        if (backup != AURA_PROBE_REGULAR ||
+            !ComputeFileSha256Hex(backupIniPath, original) ||
+            !ComputeFileSha256Hex(globalIniPath, live) || original != live ||
+            std::remove(backupIniPath.c_str()) != 0)
+            return BootstrapRestoreStatus::FailedPreserveEvidence;
         return BootstrapRestoreStatus::Clean;
     }
 
