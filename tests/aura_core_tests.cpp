@@ -14,6 +14,7 @@
 #include "aura/pico_swap_protocol.hpp"
 #include "aura/profile_state_format.hpp"
 #include "aura/profiles.hpp"
+#include "aura/portrait.hpp"
 #include "aura/save_swap_engine.hpp"
 #include "aura/schema_contract.hpp"
 #include "aura/shelves.hpp"
@@ -39,6 +40,52 @@ void Check(bool cond, const char* expr, const char* testName, int line) {
 }
 
 #define CHECK(expr) Check((expr), #expr, __func__, __LINE__)
+
+void TestPortraitContract() {
+    using namespace aura;
+    // Golden vector shared with Lens. A byte-order or CRC change must fail.
+    std::array<uint8_t,kPortraitBytes> data{};
+    std::memcpy(data.data(),"ALP1owner001",12);
+    data[12]=3;
+    data[13]=9;
+    for(unsigned y=0;y<32;++y)for(unsigned x=0;x<32;++x){
+        const unsigned p=0x8000 | x | y<<5 | (x^y)<<10;
+        const auto i=16+2*(y*32+x);
+        data[i]=uint8_t(p);
+        data[i+1]=uint8_t(p>>8);
+    }
+    auto sign=[&]{
+        const auto crc=PortraitCrc32(data.data(),2064);
+        for(unsigned i=0;i<4;++i)data[2064+i]=uint8_t(crc>>(8*i));
+        return crc;
+    };
+    CHECK(sign()==0x4389ca5fu);
+    Portrait out{};
+    auto decode=[&]{return DecodePortrait(data.data(),data.size(),"owner001",3,out);};
+    CHECK(decode() && out.set==9 && out.pixels[1]==0x8401 && out.pixels[32]==0x8420);
+    CHECK(!DecodePortrait(data.data(),2067,"owner001",3,out));
+    CHECK(!DecodePortrait(data.data(),2069,"owner001",3,out));
+    CHECK(!DecodePortrait(data.data(),2068,"owner002",3,out));
+    CHECK(!DecodePortrait(data.data(),2068,"owner001",4,out));
+    CHECK(!ValidPortraitUid("") && !ValidPortraitUid("owner001x") && !ValidPortraitUid("own/r001"));
+    data[16]^=1;
+    CHECK(!decode());
+    data[16]^=1;
+    for(unsigned i:{0u,4u,12u,13u,14u,15u,17u}){
+        auto prev=data[i];
+        data[i]=i==17?0:42;
+        sign();
+        CHECK(!decode());
+        data[i]=prev;
+    }
+    data[13]=255;
+    sign();
+    CHECK(decode() && out.set==255);
+    data[12]=12;
+    sign();
+    CHECK(!DecodePortrait(data.data(),data.size(),"owner001",12,out));
+    ++gPassed;
+}
 
 void TestColorContrastAndGlassPrism() {
     using namespace aura;
@@ -1645,6 +1692,7 @@ void TestRound2StorageSnapshotRecoveryAndContractHardening() {
 }  // namespace
 
 int main() {
+    TestPortraitContract();
     TestColorContrastAndGlassPrism();
     TestCanonicalThemesAndJsonRoundTrip();
     TestInertialScrollerAndParallax();
