@@ -609,6 +609,23 @@ void TestPhase2MultiUserProfilesContract() {
     CHECK(parsed.profiles[1].themeId == "sakura-light");
     CHECK(parsed.profiles[1].backdropFxId == "silk-wave");
     CHECK(parsed.profiles[1].languageOverride == 2);
+    const auto changed = [&](const std::string& token, const std::string& replacement) {
+        std::string copy = raw;
+        copy.replace(copy.find(token), token.size(), replacement);
+        return copy;
+    };
+    // Persisted player identifiers must not collapse into another player's directory.
+    CHECK(ParseProfilesManifestJson(changed("alice002", "ALICE002"), parsed));
+    CHECK(parsed.activeUid == "alice002");
+    CHECK(ParseProfilesManifestJson(changed("owner001", "OWNER001"), parsed));
+    CHECK(parsed.profiles[0].uid8 == "owner001");
+    CHECK(!ParseProfilesManifestJson(changed("alice002", "alice0029"), parsed));
+    CHECK(!ParseProfilesManifestJson(changed("owner001", "owner/001"), parsed));
+    CHECK(!ParseProfilesManifestJson(changed("ABXY", "ABXZ"), parsed));
+    CHECK(!ParseProfilesManifestJson(changed(",", ""), parsed));
+    CHECK(!ParseProfilesManifestJson(changed(",", ",,"), parsed));
+    CHECK(!ParseProfilesManifestJson(changed("]", ",]"), parsed));
+    CHECK(!ParseProfilesManifestJson(changed("{", "{,"), parsed));
     CHECK(IsSharedSaveNoticeRequired(true, false, false, false));
     CHECK(!IsSharedSaveNoticeRequired(false, false, false, false));
     ++gPassed;

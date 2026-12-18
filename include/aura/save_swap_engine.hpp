@@ -242,15 +242,7 @@ inline std::string ToLowerAscii(std::string_view s) {
     return out;
 }
 
-inline bool IsStrictUid8Token(std::string_view s) {
-    if (s.empty() || s.size() > 8) return false;
-    for (char c : s) {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
-            return false;
-        }
-    }
-    return true;
-}
+using aura::IsStrictUid8Token;
 
 inline bool ParseHex16Strict(std::string_view s, uint64_t& outTid) {
     if (!IsCanonicalHexN(s, 16)) return false;

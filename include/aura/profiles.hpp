@@ -74,6 +74,16 @@ struct ProfilePaths {
     }
 };
 
+inline bool IsStrictUid8Token(std::string_view s) {
+    if (s.empty() || s.size() > 8) return false;
+    for (char c : s) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline std::string SanitizeProfileUid8(std::string_view raw) {
     std::string out;
     out.reserve(8);
@@ -285,7 +295,10 @@ inline bool ParseProfileJsonObject(std::string_view json, size_t& pos, UserProfi
             out = std::move(p);
             return true;
         }
-        if (json[pos] == ',') { ++pos; continue; }
+        if (!seenKeys.empty()) {
+            if (json[pos] != ',') return false;
+            pos = detail::SkipWs(json, pos + 1);
+        }
         const size_t beforeKeyPos = pos;
         std::string key;
         if (!detail::ParseJsonString(json, pos, key)) return false;
@@ -298,14 +311,14 @@ inline bool ParseProfileJsonObject(std::string_view json, size_t& pos, UserProfi
 
         if (key == "uid8") {
             std::string v;
-            if (!detail::ParseJsonString(json, pos, v) || v.empty()) return false;
+            if (!detail::ParseJsonString(json, pos, v) || !IsStrictUid8Token(v)) return false;
             p.uid8 = v;
             sawUid = true;
         } else if (key == "displayName") {
             if (!detail::ParseJsonString(json, pos, p.displayName)) return false;
             sawDisplayName = true;
         } else if (key == "pinCombo") {
-            if (!detail::ParseJsonString(json, pos, p.pinCombo)) return false;
+            if (!detail::ParseJsonString(json, pos, p.pinCombo) || !IsValidKidLockPin(p.pinCombo)) return false;
         } else if (key == "themeId") {
             if (!detail::ParseJsonString(json, pos, p.themeId)) return false;
             sawThemeId = true;
@@ -338,7 +351,10 @@ inline bool ParseProfileJsonObject(std::string_view json, size_t& pos, UserProfi
                 pos = detail::SkipWs(json, pos);
                 if (pos >= json.size()) return false;
                 if (json[pos] == '}') { ++pos; break; }
-                if (json[pos] == ',') { ++pos; continue; }
+                if (sawR || sawG || sawB) {
+                    if (json[pos] != ',') return false;
+                    pos = detail::SkipWs(json, pos + 1);
+                }
                 std::string ck;
                 if (!detail::ParseJsonString(json, pos, ck)) return false;
                 pos = detail::SkipWs(json, pos);
@@ -347,9 +363,9 @@ inline bool ParseProfileJsonObject(std::string_view json, size_t& pos, UserProfi
                 int64_t cv = 0;
                 if (!detail::ParseJsonInt64(json, pos, cv) || cv < 0 || cv > 255) return false;
                 uint8_t ch = static_cast<uint8_t>(cv);
-                if (ck == "r") { p.accentColor.r = ch; sawR = true; }
-                else if (ck == "g") { p.accentColor.g = ch; sawG = true; }
-                else if (ck == "b") { p.accentColor.b = ch; sawB = true; }
+                if (ck == "r" && !sawR) { p.accentColor.r = ch; sawR = true; }
+                else if (ck == "g" && !sawG) { p.accentColor.g = ch; sawG = true; }
+                else if (ck == "b" && !sawB) { p.accentColor.b = ch; sawB = true; }
                 else return false;
             }
             if (!sawR || !sawG || !sawB) return false;
@@ -402,7 +418,10 @@ inline bool ParseProfilesManifestJson(std::string_view json, ProfilesManifest& o
         pos = detail::SkipWs(json, pos);
         if (pos >= json.size()) return false;
         if (json[pos] == '}') { ++pos; sawCloseBrace = true; break; }
-        if (json[pos] == ',') { ++pos; continue; }
+        if (!seenTopKeys.empty()) {
+            if (json[pos] != ',') return false;
+            pos = detail::SkipWs(json, pos + 1);
+        }
 
         const size_t beforePos = pos;
         std::string key;
@@ -421,7 +440,7 @@ inline bool ParseProfilesManifestJson(std::string_view json, ProfilesManifest& o
             sawSchema = true;
         } else if (key == "activeUid") {
             std::string v;
-            if (!detail::ParseJsonString(json, pos, v) || v.empty()) return false;
+            if (!detail::ParseJsonString(json, pos, v) || !IsStrictUid8Token(v)) return false;
             m.activeUid = SanitizeProfileUid8(v);
             sawActiveUid = true;
         } else if (key == "showBootPicker") {
@@ -437,7 +456,10 @@ inline bool ParseProfilesManifestJson(std::string_view json, ProfilesManifest& o
                 pos = detail::SkipWs(json, pos);
                 if (pos >= json.size()) return false;
                 if (json[pos] == ']') { ++pos; break; }
-                if (json[pos] == ',') { ++pos; continue; }
+                if (!m.profiles.empty()) {
+                    if (json[pos] != ',') return false;
+                    pos = detail::SkipWs(json, pos + 1);
+                }
                 const size_t itemStart = pos;
                 UserProfile p;
                 if (!ParseProfileJsonObject(json, pos, p)) return false;
